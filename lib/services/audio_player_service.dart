@@ -443,6 +443,19 @@ class AudioPlayerService extends ChangeNotifier {
     while (attempts < 5) {
       final nextIndex = _getNextIndex();
       if (nextIndex < 0) {
+        // Queue exhausted — try endless playback
+        final queued = await _tryEndlessPlayback();
+        if (queued) {
+          // New tracks were added, get the next index again
+          final newNext = _getNextIndex();
+          if (newNext >= 0) {
+            _currentIndex = newNext;
+            final nextTrack = _queue[_currentIndex];
+            print('♾️ Endless: playing ${nextTrack.name}');
+            await playTrack(nextTrack);
+            return;
+          }
+        }
         print('📋 End of queue');
         return;
       }
@@ -462,6 +475,84 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
     print('⚠️ Could not find a playable track after $attempts attempts');
+  }
+
+  /// Try to auto-queue related songs from YT Music (endless playback).
+  /// Returns true if new tracks were added to the queue.
+  Future<bool> _tryEndlessPlayback() async {
+    try {
+      final endlessEnabled = await settingsService.getEndlessPlayback();
+      if (!endlessEnabled) return false;
+
+      // Need a current track with a videoId
+      final videoId = _currentVideoId ?? _currentTrack?.id;
+      if (videoId == null || videoId.length != 11) return false;
+
+      print('♾️ Endless playback: fetching watch playlist for $videoId');
+      final watchPlaylist = await _ytMusicService.getWatchPlaylist(videoId);
+      final tracks =
+          watchPlaylist['tracks'] as List<Map<String, dynamic>>? ?? [];
+
+      if (tracks.isEmpty) {
+        print('♾️ No tracks in watch playlist');
+        return false;
+      }
+
+      print('♾️ Watch playlist returned ${tracks.length} tracks');
+
+      // Collect existing queue IDs + current videoId to avoid duplicates
+      final existingIds = _queue.map((t) => t.id).toSet();
+      existingIds.add(videoId); // Don't re-add the currently playing song
+
+      final newTracks = <Track>[];
+      for (final song in tracks) {
+        final id = song['videoId'] as String?;
+        if (id == null || existingIds.contains(id)) continue;
+
+        newTracks.add(Track(
+          id: id,
+          name: song['title'] as String? ?? '',
+          artistName: song['artist'] as String? ?? '',
+          albumArtUrl: song['thumbnail'] as String?,
+          durationMs: song['duration_ms'] as int? ?? 0,
+        ));
+      }
+
+      if (newTracks.isEmpty) {
+        print('♾️ All watch playlist tracks already in queue');
+        return false;
+      }
+
+      // Add up to 15 related tracks
+      final toAdd = newTracks.take(15).toList();
+      _queue.addAll(toAdd);
+      print('♾️ Added ${toAdd.length} tracks to queue from watch playlist');
+      notifyListeners();
+      return true;
+    } catch (e) {
+      print('♾️ Endless playback error: $e');
+      return false;
+    }
+  }
+
+  /// Proactively fetch and queue related songs when a track starts playing.
+  /// Runs in the background (fire-and-forget) so it doesn't block playback.
+  void _eagerEndlessPlayback() {
+    // Only fetch if there are no upcoming tracks after the current one
+    final hasUpcoming = _currentIndex >= 0 && _currentIndex < _queue.length - 1;
+    if (hasUpcoming) return;
+
+    // Fire-and-forget — don't await
+    Future(() async {
+      try {
+        final added = await _tryEndlessPlayback();
+        if (added) {
+          print('♾️ Eager: related songs added to queue');
+        }
+      } catch (e) {
+        print('♾️ Eager endless error: $e');
+      }
+    });
   }
 
   /// Play previous track in queue
@@ -613,6 +704,21 @@ class AudioPlayerService extends ChangeNotifier {
       await sourcePreferenceService.init();
       final savedPreference =
           await sourcePreferenceService.getPreference(track.id);
+
+      // If track ID is already a YouTube videoId (from YT Music), play directly
+      // This avoids broken searches like "SongName Unknown" when artist is missing
+      if (track.id.length == 11 && savedPreference == null) {
+        print(
+            '🎯 Track ID looks like a videoId, playing directly: ${track.id}');
+        sourcePreferenceService.setPreference(
+          track.id,
+          PreferredTrack(source: 'ytmusic', id: track.id, title: track.name),
+        );
+        await playYouTubeVideo(track.id, track.name, track: track);
+        _isLoading = false;
+        notifyListeners();
+        return;
+      }
 
       if (savedPreference != null) {
         print(
@@ -783,6 +889,10 @@ class AudioPlayerService extends ChangeNotifier {
       _currentVideoTitle = title;
       _currentVideoId = videoId;
       _currentSource = AudioSourceType.youtube;
+      if (track != null) {
+        _currentTrack = track;
+        _updateNotification();
+      }
       print('🎵 Loading: $title');
       notifyListeners();
 
@@ -796,6 +906,7 @@ class AudioPlayerService extends ChangeNotifier {
         );
         print('✅ Playback started (cached)');
         notifyListeners();
+        _eagerEndlessPlayback();
         return;
       }
 
@@ -835,6 +946,9 @@ class AudioPlayerService extends ChangeNotifier {
       await _player.open(Media(serverUrl), play: true);
       print('✅ Playback started (YouTube)');
       notifyListeners();
+
+      // Proactively populate queue with related songs if no upcoming tracks
+      _eagerEndlessPlayback();
 
       // Auto-cache in background (respects cache-enabled setting & size limit)
       if (_currentTrack != null) {

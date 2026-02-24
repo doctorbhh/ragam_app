@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 class MobileLoginScreen extends StatefulWidget {
-  const MobileLoginScreen({super.key});
+  final bool isSpotify;
+  const MobileLoginScreen({super.key, this.isSpotify = true});
 
   @override
   State<MobileLoginScreen> createState() => _MobileLoginScreenState();
@@ -16,11 +17,15 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text("Spotify Login")),
+      appBar: AppBar(
+          title:
+              Text(widget.isSpotify ? "Spotify Login" : "YouTube Music Login")),
       body: InAppWebView(
         key: webViewKey,
         initialUrlRequest: URLRequest(
-          url: WebUri("https://accounts.spotify.com/en/login"),
+          url: WebUri(widget.isSpotify
+              ? "https://accounts.spotify.com/en/login"
+              : "https://music.youtube.com"),
         ),
         initialSettings: InAppWebViewSettings(
           userAgent:
@@ -32,7 +37,8 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
         onLoadStop: (controller, url) async {
           if (_isDone) return;
 
-          if (url != null &&
+          if (widget.isSpotify &&
+              url != null &&
               url.toString().startsWith("https://accounts.spotify.com") &&
               url.toString().contains("/status")) {
             // Get all cookies from open.spotify.com as well
@@ -69,6 +75,33 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
               Navigator.of(context).pop({
                 'sp_dc': spDc,
                 'sp_t': spT, // May be null if not captured
+              });
+            }
+          } else if (!widget.isSpotify &&
+              url != null &&
+              url.toString().contains("music.youtube.com")) {
+            final cookieManager = CookieManager.instance();
+
+            // Get cookies for youtube
+            final cookies = await cookieManager.getCookies(url: url);
+
+            String? sapisid;
+            String cookieString = "";
+
+            for (var cookie in cookies) {
+              cookieString += "${cookie.name}=${cookie.value}; ";
+              if (cookie.name == "SAPISID") sapisid = cookie.value;
+            }
+
+            print(
+                "Cookies captured - SAPISID: ${sapisid != null}, All cookies length: ${cookieString.length}");
+
+            // Login is successful if we have SAPISID
+            if (sapisid != null && mounted && !_isDone) {
+              _isDone = true;
+              Navigator.of(context).pop({
+                'sapisid': sapisid,
+                'cookie_string': cookieString,
               });
             }
           }

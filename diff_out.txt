@@ -1,0 +1,2520 @@
+diff --git a/lib/models/spotify_credentials.dart b/lib/models/spotify_credentials.dart
+index 7bc78a0..7c65182 100644
+--- a/lib/models/spotify_credentials.dart
++++ b/lib/models/spotify_credentials.dart
+@@ -3,12 +3,16 @@ class SpotifyCredentials {
+   final int expirationTimestamp;
+   final String spDcCookie;
+   final String? spTCookie;
++  final String? sapisid;
++  final String? cookieString;
+ 
+   SpotifyCredentials({
+     required this.accessToken,
+     required this.expirationTimestamp,
+     required this.spDcCookie,
+     this.spTCookie,
++    this.sapisid,
++    this.cookieString,
+   });
+ 
+   bool get isExpired =>
+@@ -16,10 +20,12 @@ class SpotifyCredentials {
+ 
+   factory SpotifyCredentials.fromJson(Map<String, dynamic> json) {
+     return SpotifyCredentials(
+-      accessToken: json['accessToken'],
+-      expirationTimestamp: json['expirationTimestamp'],
+-      spDcCookie: json['spDcCookie'],
++      accessToken: json['accessToken'] ?? '',
++      expirationTimestamp: json['expirationTimestamp'] ?? 0,
++      spDcCookie: json['spDcCookie'] ?? '',
+       spTCookie: json['spTCookie'],
++      sapisid: json['sapisid'],
++      cookieString: json['cookieString'],
+     );
+   }
+ 
+@@ -28,5 +34,7 @@ class SpotifyCredentials {
+         'expirationTimestamp': expirationTimestamp,
+         'spDcCookie': spDcCookie,
+         'spTCookie': spTCookie,
++        'sapisid': sapisid,
++        'cookieString': cookieString,
+       };
+ }
+diff --git a/lib/providers.dart b/lib/providers.dart
+index d84008c..4a1a7b7 100644
+--- a/lib/providers.dart
++++ b/lib/providers.dart
+@@ -3,6 +3,7 @@ import 'services/spotify_auth_service.dart';
+ import 'services/spotify_gql_service.dart';
+ import 'services/audio_player_service.dart';
+ import 'services/youtube_service.dart';
++import 'services/ytmusic_service.dart';
+ 
+ /// Spotify Auth Service Provider
+ final authServiceProvider = Provider<SpotifyAuthService>((ref) {
+@@ -24,6 +25,11 @@ final youtubeServiceProvider = Provider<YouTubeService>((ref) {
+   return service;
+ });
+ 
++/// YouTube Music API Provider
++final ytMusicServiceProvider = Provider<YTMusicService>((ref) {
++  return YTMusicService();
++});
++
+ /// Audio Player Provider - ChangeNotifier for reactive UI updates
+ final audioPlayerProvider = ChangeNotifierProvider<AudioPlayerService>((ref) {
+   return getAudioPlayerService();
+diff --git a/lib/services/audio_player_service.dart b/lib/services/audio_player_service.dart
+index 2268b27..6331948 100644
+--- a/lib/services/audio_player_service.dart
++++ b/lib/services/audio_player_service.dart
+@@ -443,6 +443,19 @@ class AudioPlayerService extends ChangeNotifier {
+     while (attempts < 5) {
+       final nextIndex = _getNextIndex();
+       if (nextIndex < 0) {
++        // Queue exhausted — try endless playback
++        final queued = await _tryEndlessPlayback();
++        if (queued) {
++          // New tracks were added, get the next index again
++          final newNext = _getNextIndex();
++          if (newNext >= 0) {
++            _currentIndex = newNext;
++            final nextTrack = _queue[_currentIndex];
++            print('♾️ Endless: playing ${nextTrack.name}');
++            await playTrack(nextTrack);
++            return;
++          }
++        }
+         print('📋 End of queue');
+         return;
+       }
+@@ -464,6 +477,84 @@ class AudioPlayerService extends ChangeNotifier {
+     print('⚠️ Could not find a playable track after $attempts attempts');
+   }
+ 
++  /// Try to auto-queue related songs from YT Music (endless playback).
++  /// Returns true if new tracks were added to the queue.
++  Future<bool> _tryEndlessPlayback() async {
++    try {
++      final endlessEnabled = await settingsService.getEndlessPlayback();
++      if (!endlessEnabled) return false;
++
++      // Need a current track with a videoId
++      final videoId = _currentVideoId ?? _currentTrack?.id;
++      if (videoId == null || videoId.length != 11) return false;
++
++      print('♾️ Endless playback: fetching watch playlist for $videoId');
++      final watchPlaylist = await _ytMusicService.getWatchPlaylist(videoId);
++      final tracks =
++          watchPlaylist['tracks'] as List<Map<String, dynamic>>? ?? [];
++
++      if (tracks.isEmpty) {
++        print('♾️ No tracks in watch playlist');
++        return false;
++      }
++
++      print('♾️ Watch playlist returned ${tracks.length} tracks');
++
++      // Collect existing queue IDs + current videoId to avoid duplicates
++      final existingIds = _queue.map((t) => t.id).toSet();
++      existingIds.add(videoId); // Don't re-add the currently playing song
++
++      final newTracks = <Track>[];
++      for (final song in tracks) {
++        final id = song['videoId'] as String?;
++        if (id == null || existingIds.contains(id)) continue;
++
++        newTracks.add(Track(
++          id: id,
++          name: song['title'] as String? ?? '',
++          artistName: song['artist'] as String? ?? '',
++          albumArtUrl: song['thumbnail'] as String?,
++          durationMs: song['duration_ms'] as int? ?? 0,
++        ));
++      }
++
++      if (newTracks.isEmpty) {
++        print('♾️ All watch playlist tracks already in queue');
++        return false;
++      }
++
++      // Add up to 15 related tracks
++      final toAdd = newTracks.take(15).toList();
++      _queue.addAll(toAdd);
++      print('♾️ Added ${toAdd.length} tracks to queue from watch playlist');
++      notifyListeners();
++      return true;
++    } catch (e) {
++      print('♾️ Endless playback error: $e');
++      return false;
++    }
++  }
++
++  /// Proactively fetch and queue related songs when a track starts playing.
++  /// Runs in the background (fire-and-forget) so it doesn't block playback.
++  void _eagerEndlessPlayback() {
++    // Only fetch if there are no upcoming tracks after the current one
++    final hasUpcoming = _currentIndex >= 0 && _currentIndex < _queue.length - 1;
++    if (hasUpcoming) return;
++
++    // Fire-and-forget — don't await
++    Future(() async {
++      try {
++        final added = await _tryEndlessPlayback();
++        if (added) {
++          print('♾️ Eager: related songs added to queue');
++        }
++      } catch (e) {
++        print('♾️ Eager endless error: $e');
++      }
++    });
++  }
++
+   /// Play previous track in queue
+   Future<void> playPrevious() async {
+     if (_queue.isEmpty) return;
+@@ -614,6 +705,21 @@ class AudioPlayerService extends ChangeNotifier {
+       final savedPreference =
+           await sourcePreferenceService.getPreference(track.id);
+ 
++      // If track ID is already a YouTube videoId (from YT Music), play directly
++      // This avoids broken searches like "SongName Unknown" when artist is missing
++      if (track.id.length == 11 && savedPreference == null) {
++        print(
++            '🎯 Track ID looks like a videoId, playing directly: ${track.id}');
++        sourcePreferenceService.setPreference(
++          track.id,
++          PreferredTrack(source: 'ytmusic', id: track.id, title: track.name),
++        );
++        await playYouTubeVideo(track.id, track.name, track: track);
++        _isLoading = false;
++        notifyListeners();
++        return;
++      }
++
+       if (savedPreference != null) {
+         print(
+             '⭐ Found saved preference: ${savedPreference.source} - ${savedPreference.title}');
+@@ -783,6 +889,10 @@ class AudioPlayerService extends ChangeNotifier {
+       _currentVideoTitle = title;
+       _currentVideoId = videoId;
+       _currentSource = AudioSourceType.youtube;
++      if (track != null) {
++        _currentTrack = track;
++        _updateNotification();
++      }
+       print('🎵 Loading: $title');
+       notifyListeners();
+ 
+@@ -796,6 +906,7 @@ class AudioPlayerService extends ChangeNotifier {
+         );
+         print('✅ Playback started (cached)');
+         notifyListeners();
++        _eagerEndlessPlayback();
+         return;
+       }
+ 
+@@ -836,6 +947,9 @@ class AudioPlayerService extends ChangeNotifier {
+       print('✅ Playback started (YouTube)');
+       notifyListeners();
+ 
++      // Proactively populate queue with related songs if no upcoming tracks
++      _eagerEndlessPlayback();
++
+       // Auto-cache in background (respects cache-enabled setting & size limit)
+       if (_currentTrack != null) {
+         final trackToCache = _currentTrack!;
+diff --git a/lib/services/library_service.dart b/lib/services/library_service.dart
+index c2ba5ba..6acb1bd 100644
+--- a/lib/services/library_service.dart
++++ b/lib/services/library_service.dart
+@@ -9,6 +9,7 @@ class SavedLibraryItem {
+   final String? imageUrl;
+   final String? owner;
+   final DateTime savedAt;
++  final List<Map<String, dynamic>>? tracks;
+ 
+   SavedLibraryItem({
+     required this.id,
+@@ -17,6 +18,7 @@ class SavedLibraryItem {
+     this.imageUrl,
+     this.owner,
+     DateTime? savedAt,
++    this.tracks,
+   }) : savedAt = savedAt ?? DateTime.now();
+ 
+   Map<String, dynamic> toJson() => {
+@@ -26,6 +28,7 @@ class SavedLibraryItem {
+         'imageUrl': imageUrl,
+         'owner': owner,
+         'savedAt': savedAt.toIso8601String(),
++        'tracks': tracks,
+       };
+ 
+   factory SavedLibraryItem.fromJson(Map<String, dynamic> json) {
+@@ -38,6 +41,9 @@ class SavedLibraryItem {
+       savedAt: json['savedAt'] != null
+           ? DateTime.tryParse(json['savedAt']) ?? DateTime.now()
+           : DateTime.now(),
++      tracks: json['tracks'] != null
++          ? List<Map<String, dynamic>>.from(json['tracks'])
++          : null,
+     );
+   }
+ }
+@@ -92,6 +98,15 @@ class LibraryService {
+   /// Check if an item is saved
+   bool isSaved(String id) => _items.any((i) => i.id == id);
+ 
++  /// Get a specific saved item
++  SavedLibraryItem? getItem(String id) {
++    try {
++      return _items.firstWhere((i) => i.id == id);
++    } catch (_) {
++      return null;
++    }
++  }
++
+   /// Save a playlist or album
+   Future<void> save(SavedLibraryItem item) async {
+     // Don't duplicate
+diff --git a/lib/services/settings_service.dart b/lib/services/settings_service.dart
+index b2e1e8a..89c54d3 100644
+--- a/lib/services/settings_service.dart
++++ b/lib/services/settings_service.dart
+@@ -12,6 +12,7 @@ class SettingsService {
+   static const String _keyCacheSizeLimit = 'cache_size_limit_mb';
+   static const String _keyDownloadPath = 'download_path';
+   static const String _keyGuestMode = 'guest_mode';
++  static const String _keyEndlessPlayback = 'endless_playback';
+ 
+   SharedPreferences? _prefs;
+ 
+@@ -134,6 +135,20 @@ class SettingsService {
+     await init();
+     await _prefs?.setBool(_keyGuestMode, value);
+   }
++
++  // ==================== ENDLESS PLAYBACK ====================
++
++  /// Get endless playback enabled (default: true)
++  Future<bool> getEndlessPlayback() async {
++    await init();
++    return _prefs?.getBool(_keyEndlessPlayback) ?? true;
++  }
++
++  /// Set endless playback
++  Future<void> setEndlessPlayback(bool value) async {
++    await init();
++    await _prefs?.setBool(_keyEndlessPlayback, value);
++  }
+ }
+ 
+ /// Global settings instance
+diff --git a/lib/services/spotify_auth_service.dart b/lib/services/spotify_auth_service.dart
+index 944385b..7c7e509 100644
+--- a/lib/services/spotify_auth_service.dart
++++ b/lib/services/spotify_auth_service.dart
+@@ -11,7 +11,7 @@ import 'settings_service.dart';
+ /// Uses TOTP-based authentication with sp_dc cookie
+ class SpotifyAuthService {
+   static const String _nuanceUrl =
+-      'https://codeberg.org/sonic-liberation/blubber-junkyard-elitism/raw/branch/main/nuances.json';
++      'https://gist.githubusercontent.com/saraansx/a622d4c1a12c36afdcf701201e9482a3/raw/9afe2c9c7d1a5eb3f7a05d0002a94f45b73682d0/nuance.json';
+ 
+   static const String _serverTimeUrl =
+       'https://open.spotify.com/api/server-time';
+@@ -169,9 +169,31 @@ class SpotifyAuthService {
+   Future<void> authenticateWithCookies(Map<String, String?> cookies) async {
+     final spDc = cookies['sp_dc'];
+     final spT = cookies['sp_t'];
++    final sapisid = cookies['sapisid'];
++    final cookieString = cookies['cookie_string'];
++
++    if (sapisid != null) {
++      print(
++          "[SpotifyAuth] Authenticating with YouTube Music SAPISID: ${sapisid.substring(0, min(10, sapisid.length))}...");
++
++      _credentials = SpotifyCredentials(
++        accessToken: 'yt_mock_token',
++        expirationTimestamp:
++            DateTime.now().millisecondsSinceEpoch + 31536000000, // 1 year
++        spDcCookie: 'yt_mock_sp_dc',
++        sapisid: sapisid,
++        cookieString: cookieString,
++      );
++
++      await _saveCredentials();
++      await settingsService.setGuestMode(false); // Clear guest mode
++      _authStateController.add('login');
++      print('[SpotifyAuth] ✅ Login Successful (YouTube Music)');
++      return;
++    }
+ 
+     if (spDc == null) {
+-      throw Exception('sp_dc cookie is required');
++      throw Exception('sp_dc or sapisid cookie is required');
+     }
+ 
+     print(
+@@ -234,7 +256,14 @@ class SpotifyAuthService {
+ 
+   /// Refresh credentials using stored sp_dc cookie
+   Future<void> refresh() async {
+-    if (_credentials?.spDcCookie == null) {
++    if (_credentials?.sapisid != null) {
++      print('[SpotifyAuth] YouTube Music session is valid (mock refresh).');
++      _authStateController.add('refreshed');
++      return;
++    }
++
++    if (_credentials?.spDcCookie == null ||
++        _credentials?.spDcCookie == 'yt_mock_sp_dc') {
+       print('[SpotifyAuth] No cookie found. Cannot refresh.');
+       return;
+     }
+diff --git a/lib/services/spotify_gql_service.dart b/lib/services/spotify_gql_service.dart
+index 9cfee90..49cb090 100644
+--- a/lib/services/spotify_gql_service.dart
++++ b/lib/services/spotify_gql_service.dart
+@@ -88,6 +88,12 @@ class SpotifyGqlService {
+     final token = _accessToken;
+     if (token == null) throw Exception('Not authenticated');
+ 
++    // If using YouTube Music mock token, return empty valid structure instead of 401
++    if (token == 'yt_mock_token') {
++      print('⚠️ Bypassing Spotify GraphQL for YT Music session');
++      return _getMockResponse(operationName);
++    }
++
+     final hash = _hashes[operationName];
+     if (hash == null) throw Exception('Unknown operation: $operationName');
+ 
+@@ -119,6 +125,67 @@ class SpotifyGqlService {
+     return jsonDecode(response.body);
+   }
+ 
++  /// Generate mock responses for YT Music session
++  Map<String, dynamic> _getMockResponse(String operationName) {
++    switch (operationName) {
++      case 'home':
++        return {
++          'data': {
++            'home': {
++              'sectionContainer': {
++                'sections': {'items': []}
++              }
++            }
++          }
++        };
++      case 'profileAttributes':
++        return {
++          'data': {
++            'me': {
++              'profile': {
++                'name': 'YouTube Music User',
++                'uri': 'spotify:user:ytmusic',
++                'avatar': null,
++              }
++            }
++          }
++        };
++      case 'fetchLibraryTracks':
++        return {
++          'data': {
++            'me': {
++              'library': {
++                'tracks': {'items': [], 'totalCount': 0}
++              }
++            }
++          }
++        };
++      case 'libraryV3':
++        return {
++          'data': {
++            'me': {
++              'libraryV3': {
++                'items': [],
++                'totalCount': 0,
++                'pagingInfo': {'limit': 20, 'offset': 0}
++              }
++            }
++          }
++        };
++      case 'fetchPlaylist':
++      case 'getAlbum':
++      case 'getTrack':
++      case 'searchDesktop':
++      case 'searchTracks':
++      case 'searchAlbums':
++      case 'searchArtists':
++      case 'searchPlaylists':
++      default:
++        // Default empty structure for most list responses
++        return {'data': {}};
++    }
++  }
++
+   // ==================== CONVERTERS ====================
+ 
+   /// Convert album items from GraphQL response
+diff --git a/lib/services/ytmusic_service.dart b/lib/services/ytmusic_service.dart
+index 6aa016d..a2241e5 100644
+--- a/lib/services/ytmusic_service.dart
++++ b/lib/services/ytmusic_service.dart
+@@ -1,5 +1,6 @@
+-import 'dart:convert';
++﻿import 'dart:convert';
+ import 'dart:developer';
++import 'package:crypto/crypto.dart';
+ import 'package:http/http.dart' as http;
+ 
+ /// YouTube Music Service for searching and streaming from YT Music
+@@ -28,7 +29,7 @@ class YTMusicService {
+   Future<void> init() async {
+     if (_isInitialized) return;
+ 
+-    _headers = await _initializeHeaders();
++    _headers = _initializeHeaders();
+     _context = _initializeContext();
+ 
+     if (!_headers.containsKey('X-Goog-Visitor-Id')) {
+@@ -39,7 +40,7 @@ class YTMusicService {
+     }
+ 
+     _isInitialized = true;
+-    print('✅ YT Music service initialized');
++    print('âœ… YT Music service initialized');
+   }
+ 
+   Map<String, String> _initializeHeaders() {
+@@ -99,18 +100,34 @@ class YTMusicService {
+     String endpoint,
+     Map<String, dynamic> body, {
+     String additionalParams = '',
++    String? sapisid,
++    String? cookieString,
++    String? ctoken,
+   }) async {
+     await init();
+ 
+     final requestBody = {...body, ..._context};
+ 
+-    final uri = Uri.parse(
+-        '$_httpsYtmDomain$_baseApiEndpoint$endpoint$_ytmParams$additionalParams');
++    String urlStr =
++        '$_httpsYtmDomain$_baseApiEndpoint$endpoint$_ytmParams$additionalParams';
++    if (ctoken != null) {
++      urlStr += '&ctoken=$ctoken&continuation=$ctoken&type=next';
++    }
++    final uri = Uri.parse(urlStr);
++
++    final reqHeaders = Map<String, String>.from(_headers);
++    if (sapisid != null && cookieString != null) {
++      final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++      final message = '$timestamp $sapisid $_httpsYtmDomain';
++      final hash = sha1.convert(utf8.encode(message)).toString();
++      reqHeaders['Authorization'] = 'SAPISIDHASH ${timestamp}_$hash';
++      reqHeaders['Cookie'] = cookieString;
++    }
+ 
+     try {
+       final response = await http.post(
+         uri,
+-        headers: _headers,
++        headers: reqHeaders,
+         body: jsonEncode(requestBody),
+       );
+ 
+@@ -124,6 +141,940 @@ class YTMusicService {
+     return {};
+   }
+ 
++  /// Get home page sections for authenticated user.
++  /// Follows continuation tokens to fetch ALL sections (like ytmusicapi get_home).
++  Future<List<Map<String, dynamic>>> getHome(
++      String sapisid, String cookieString,
++      {int limit = 100}) async {
++    final allSections = <Map<String, dynamic>>[];
++
++    // First request
++    final response = await _sendRequest(
++        'browse',
++        {
++          'browseId': 'FEmusic_home',
++        },
++        sapisid: sapisid,
++        cookieString: cookieString);
++
++    // Parse initial response
++    final tabs = _nav(
++            response, ['contents', 'singleColumnBrowseResultsRenderer', 'tabs'])
++        as List?;
++    final content = tabs?.firstWhere((tab) => tab['tabRenderer'] != null,
++        orElse: () => {})['tabRenderer']?['content'];
++    if (content == null) return allSections;
++
++    final sectionList = content['sectionListRenderer'];
++    final initialContents = sectionList?['contents'] as List?;
++    if (initialContents != null) {
++      allSections.addAll(_parseSectionList(initialContents));
++    }
++
++    // Follow continuations to get all sections
++    var continuations = sectionList?['continuations'] as List?;
++    int page = 0;
++    while (continuations != null &&
++        continuations.isNotEmpty &&
++        allSections.length < limit &&
++        page < 15) {
++      page++;
++      final ctoken =
++          continuations[0]['nextContinuationData']?['continuation'] as String?;
++      if (ctoken == null) break;
++
++      final contResponse = await _sendRequest('browse', {},
++          sapisid: sapisid, cookieString: cookieString, ctoken: ctoken);
++
++      // Continuation data can be in two places:
++      // 1) continuationContents.sectionListContinuation
++      final sectionListCont =
++          contResponse['continuationContents']?['sectionListContinuation'];
++      if (sectionListCont != null) {
++        final contSections = sectionListCont['contents'] as List?;
++        if (contSections != null) {
++          allSections.addAll(_parseSectionList(contSections));
++        }
++        continuations = sectionListCont['continuations'] as List?;
++        continue;
++      }
++
++      // 2) contents.singleColumnBrowseResultsRenderer (reloaded full page)
++      final tabs2 = _nav(contResponse,
++          ['contents', 'singleColumnBrowseResultsRenderer', 'tabs']) as List?;
++      if (tabs2 != null) {
++        // Find tabs with actual content
++        for (var tab in tabs2) {
++          final tabContent = tab['tabRenderer']?['content'];
++          if (tabContent != null) {
++            final sl2 = tabContent['sectionListRenderer'];
++            final contSections2 = sl2?['contents'] as List?;
++            if (contSections2 != null) {
++              allSections.addAll(_parseSectionList(contSections2));
++            }
++            continuations = sl2?['continuations'] as List?;
++            break;
++          }
++        }
++        // If no tab had content, check appendContinuationItemsAction
++        if (allSections.length <= (initialContents?.length ?? 0)) {
++          final onResp = contResponse['onResponseReceivedActions'] as List?;
++          if (onResp != null) {
++            for (var action in onResp) {
++              final items = action['appendContinuationItemsAction']
++                  ?['continuationItems'] as List?;
++              if (items != null) {
++                allSections.addAll(_parseSectionList(items));
++              }
++            }
++          }
++          break;
++        }
++      } else {
++        break;
++      }
++    }
++
++    log('YTMusic Home: loaded ${allSections.length} sections over ${page + 1} pages',
++        name: 'YTMusic');
++    return allSections;
++  }
++
++  /// Parse a raw list of section items into structured section data.
++  /// Matches the ytmusicapi Python pattern for extracting home shelves.
++  List<Map<String, dynamic>> _parseSectionList(List sections) {
++    final result = <Map<String, dynamic>>[];
++    try {
++      for (var section in sections) {
++        var shelf = section['musicCarouselShelfRenderer'];
++        shelf ??= section['musicImmersiveCarouselShelfRenderer'];
++        if (shelf == null) continue;
++
++        final headerRenderer = shelf['header']
++                ?['musicCarouselShelfBasicHeaderRenderer'] ??
++            shelf['header']?['musicImmersiveCarouselShelfBasicHeaderRenderer'];
++        final titleRuns = headerRenderer?['title']?['runs'] as List?;
++        final sectionTitle =
++            titleRuns?.firstOrNull?['text'] as String? ?? 'Home';
++
++        final items = shelf['contents'] as List?;
++        if (items == null) continue;
++
++        final parsedItems = <Map<String, dynamic>>[];
++        for (var item in items) {
++          Map<String, dynamic>? parsed;
++          if (item.containsKey('musicTwoRowItemRenderer')) {
++            parsed = _parseTwoRowItem(item['musicTwoRowItemRenderer']);
++          } else if (item.containsKey('musicResponsiveListItemRenderer')) {
++            parsed = _parseFlatSong(item['musicResponsiveListItemRenderer']);
++          }
++          if (parsed != null) {
++            parsedItems.add(parsed);
++          }
++        }
++
++        if (parsedItems.isNotEmpty) {
++          result.add({
++            'id': sectionTitle.replaceAll(' ', '_'),
++            'uri': sectionTitle.replaceAll(' ', '_'),
++            'title': sectionTitle,
++            'items': parsedItems,
++          });
++        }
++      }
++    } catch (e) {
++      log('YTMusic parse sections error: $e', name: 'YTMusic');
++    }
++    return result;
++  }
++
++  /// Parse a musicTwoRowItemRenderer (albums, playlists, artists, videos).
++  /// Uses pageType from browseEndpoint for reliable type detection.
++  Map<String, dynamic>? _parseTwoRowItem(Map<String, dynamic> renderer) {
++    final titleRun = _nav(renderer, ['title', 'runs', 0]);
++    if (titleRun == null) return null;
++
++    final itemName = titleRun['text'] as String? ?? '';
++    final navEndpoint =
++        renderer['navigationEndpoint'] ?? titleRun['navigationEndpoint'];
++
++    // Detect type using pageType (most reliable, matches ytmusicapi Python)
++    final pageType = _nav(navEndpoint, [
++      'browseEndpoint',
++      'browseEndpointContextSupportedConfigs',
++      'browseEndpointContextMusicConfig',
++      'pageType'
++    ]) as String?;
++    final watchVideoId =
++        _nav(navEndpoint, ['watchEndpoint', 'videoId']) as String?;
++    final watchPlaylistId =
++        _nav(navEndpoint, ['watchPlaylistEndpoint', 'playlistId']) as String?;
++    final browseId =
++        _nav(navEndpoint, ['browseEndpoint', 'browseId']) as String? ?? '';
++
++    String objectType;
++    String id;
++
++    if (watchVideoId != null) {
++      // Song or music video
++      objectType = 'Track';
++      id = watchVideoId;
++    } else if (watchPlaylistId != null &&
++        (pageType == null || pageType.isEmpty)) {
++      // Watch playlist (radio/mix) â€” no pageType means it's not a browsable playlist
++      objectType = 'Playlist';
++      id = watchPlaylistId;
++    } else if (pageType == 'MUSIC_PAGE_TYPE_PLAYLIST') {
++      objectType = 'Playlist';
++      id = browseId.startsWith('VL') ? browseId.substring(2) : browseId;
++    } else if (pageType == 'MUSIC_PAGE_TYPE_ALBUM' ||
++        pageType == 'MUSIC_PAGE_TYPE_AUDIOBOOK') {
++      objectType = 'Album';
++      id = browseId;
++    } else if (pageType == 'MUSIC_PAGE_TYPE_ARTIST' ||
++        pageType == 'MUSIC_PAGE_TYPE_USER_CHANNEL') {
++      objectType = 'Artist';
++      id = browseId;
++    } else if (browseId.startsWith('VL') ||
++        browseId.startsWith('RD') ||
++        browseId.startsWith('PL')) {
++      objectType = 'Playlist';
++      id = browseId;
++    } else if (browseId.startsWith('MPRE')) {
++      objectType = 'Album';
++      id = browseId;
++    } else if (browseId.startsWith('UC')) {
++      objectType = 'Artist';
++      id = browseId;
++    } else {
++      objectType = 'Unknown';
++      id = browseId;
++    }
++
++    if (id.isEmpty) return null;
++
++    final images = _getThumbnails(renderer);
++    final subRuns = _nav(renderer, ['subtitle', 'runs']) as List? ?? [];
++    final description = subRuns.map((r) => r['text'] as String).join('');
++
++    // Extract artists from subtitle runs
++    final artists = <Map<String, dynamic>>[];
++    for (var run in subRuns) {
++      final runBrowseId =
++          _nav(run, ['navigationEndpoint', 'browseEndpoint', 'browseId'])
++              as String?;
++      if (runBrowseId != null &&
++          (runBrowseId.startsWith('UC') || runBrowseId.startsWith('FE'))) {
++        artists
++            .add({'id': runBrowseId, 'uri': runBrowseId, 'name': run['text']});
++      }
++    }
++
++    return {
++      'objectType': objectType,
++      'id': id,
++      'uri': id,
++      'name': itemName,
++      'description': description,
++      'images': images,
++      if (objectType == 'Playlist')
++        'owner': {'id': '', 'display_name': description, 'images': []},
++      if (artists.isNotEmpty) 'artists': artists,
++      if (objectType == 'Track') 'videoId': id,
++    };
++  }
++
++  /// Parse a musicResponsiveListItemRenderer (flat song in Quick Picks etc).
++  /// Matches the ytmusicapi parseFlatSong pattern.
++  Map<String, dynamic>? _parseFlatSong(Map<String, dynamic> renderer) {
++    final flexColumns = renderer['flexColumns'] as List? ?? [];
++
++    // Extract title
++    final title = _nav(flexColumns.firstOrNull, [
++          'musicResponsiveListItemFlexColumnRenderer',
++          'text',
++          'runs',
++          0,
++          'text'
++        ]) as String? ??
++        '';
++
++    // Extract videoId from multiple locations
++    String videoId = '';
++    videoId = _nav(flexColumns.firstOrNull, [
++          'musicResponsiveListItemFlexColumnRenderer',
++          'text',
++          'runs',
++          0,
++          'navigationEndpoint',
++          'watchEndpoint',
++          'videoId'
++        ]) as String? ??
++        '';
++    if (videoId.isEmpty) {
++      videoId = renderer['playlistItemData']?['videoId'] as String? ?? '';
++    }
++    if (videoId.isEmpty) {
++      videoId = _nav(renderer, [
++            'overlay',
++            'musicItemThumbnailOverlayRenderer',
++            'content',
++            'musicPlayButtonRenderer',
++            'playNavigationEndpoint',
++            'watchEndpoint',
++            'videoId'
++          ]) as String? ??
++          '';
++    }
++
++    if (videoId.isEmpty && title.isEmpty) return null;
++
++    // Parse artists from flex column 1
++    final artistRuns = _nav(flexColumns.length > 1 ? flexColumns[1] : null, [
++          'musicResponsiveListItemFlexColumnRenderer',
++          'text',
++          'runs'
++        ]) as List? ??
++        [];
++
++    final artists = <Map<String, dynamic>>[];
++    for (var run in artistRuns) {
++      final aBrowseId =
++          _nav(run, ['navigationEndpoint', 'browseEndpoint', 'browseId'])
++              as String?;
++      if (aBrowseId != null && run['text'] != null) {
++        artists.add({'id': aBrowseId, 'uri': aBrowseId, 'name': run['text']});
++      }
++    }
++    final subtitle = artistRuns.map((r) => r['text'] as String).join('');
++
++    // If no artists found, use full subtitle
++    if (artists.isEmpty && subtitle.isNotEmpty) {
++      final firstPart = subtitle.split(' \u2022 ').first.split(' & ').first;
++      artists.add({'id': '', 'uri': '', 'name': firstPart});
++    }
++
++    // Parse album from flex column 2
++    Map<String, dynamic>? album;
++    if (flexColumns.length > 2) {
++      final albumRun = _nav(flexColumns[2],
++          ['musicResponsiveListItemFlexColumnRenderer', 'text', 'runs', 0]);
++      if (albumRun != null) {
++        album = {
++          'name': albumRun['text'] ?? '',
++          'id': _nav(albumRun, [
++                'navigationEndpoint',
++                'browseEndpoint',
++                'browseId'
++              ]) as String? ??
++              '',
++        };
++      }
++    }
++
++    // Thumbnails
++    final images = _nav(renderer, [
++          'thumbnail',
++          'musicThumbnailRenderer',
++          'thumbnail',
++          'thumbnails'
++        ]) as List? ??
++        [];
++
++    // Duration
++    final durationText = _nav(renderer, [
++      'fixedColumns',
++      0,
++      'musicResponsiveListItemFixedColumnRenderer',
++      'text',
++      'runs',
++      0,
++      'text'
++    ]) as String?;
++    int durationMs = 0;
++    if (durationText != null) {
++      durationMs = _parseDuration(durationText);
++    }
++
++    return {
++      'objectType': 'Track',
++      'id': videoId.isNotEmpty ? videoId : title.hashCode.toString(),
++      'uri': videoId,
++      'name': title,
++      'description': subtitle,
++      'videoId': videoId,
++      'duration_ms': durationMs,
++      'images': images
++          .map((img) => {
++                'url': img['url'] ?? '',
++                'width': img['width'] ?? 0,
++                'height': img['height'] ?? 0,
++              })
++          .toList(),
++      if (artists.isNotEmpty) 'artists': artists,
++      if (album != null)
++        'album': {
++          'id': album['id'],
++          'name': album['name'],
++          'images': images
++              .map((img) => {
++                    'url': img['url'] ?? '',
++                    'width': img['width'] ?? 0,
++                    'height': img['height'] ?? 0,
++                  })
++              .toList(),
++        },
++    };
++  }
++
++  /// Get thumbnails from a renderer (handles both thumbnailRenderer and thumbnail paths)
++  List<Map<String, dynamic>> _getThumbnails(Map<String, dynamic> renderer) {
++    List? raw;
++    if (renderer.containsKey('thumbnailRenderer')) {
++      raw = _nav(renderer, [
++        'thumbnailRenderer',
++        'musicThumbnailRenderer',
++        'thumbnail',
++        'thumbnails'
++      ]) as List?;
++    } else if (renderer.containsKey('thumbnail')) {
++      raw = _nav(renderer, [
++        'thumbnail',
++        'musicThumbnailRenderer',
++        'thumbnail',
++        'thumbnails'
++      ]) as List?;
++    }
++    raw ??= [];
++    return raw
++        .map((img) => <String, dynamic>{
++              'url': img['url'] ?? '',
++              'width': img['width'] ?? 0,
++              'height': img['height'] ?? 0,
++            })
++        .toList();
++  }
++
++  /// Get playlist, album, or artist tracks
++  Future<Map<String, dynamic>> getPlaylist(String browseId,
++      {String? sapisid, String? cookieString}) async {
++    // UC browseIds are artist/channel pages â€” fetch their top songs instead
++    if (browseId.startsWith('UC')) {
++      log('YTMusic getPlaylist: routing UC browseId to artist songs',
++          name: 'YTMusic');
++      return _getArtistSongs(browseId,
++          sapisid: sapisid, cookieString: cookieString);
++    }
++
++    String reqId = browseId;
++    // Only add VL prefix for actual playlist IDs, NOT album browseIds
++    final isAlbumBrowseId = reqId.startsWith('MPRE');
++    if (!isAlbumBrowseId &&
++        !reqId.startsWith('VL') &&
++        !reqId.startsWith('OLAK')) {
++      reqId = 'VL$reqId';
++    }
++
++    log('YTMusic getPlaylist: browseId=$browseId reqId=$reqId',
++        name: 'YTMusic');
++
++    final response = await _sendRequest(
++        'browse',
++        {
++          'browseId': reqId,
++        },
++        sapisid: sapisid,
++        cookieString: cookieString);
++
++    return _parsePlaylistContents(response, browseId);
++  }
++
++  /// Browse an artist/channel page and extract their songs
++  /// Matches TypeScript extractChannelSongs: checks both musicShelfRenderer
++  /// (flat song lists) and musicCarouselShelfRenderer (carousel two-row items)
++  Future<Map<String, dynamic>> _getArtistSongs(String channelId,
++      {String? sapisid, String? cookieString}) async {
++    final response = await _sendRequest(
++        'browse',
++        {
++          'browseId': channelId,
++        },
++        sapisid: sapisid,
++        cookieString: cookieString);
++
++    try {
++      // Extract artist name from header
++      final header = response['header']?['musicImmersiveHeaderRenderer'] ??
++          response['header']?['musicVisualHeaderRenderer'] ??
++          response['header']?['musicHeaderRenderer'] ??
++          response['header']?['musicResponsiveHeaderRenderer'];
++      final artistName =
++          _nav(header, ['title', 'runs', 0, 'text']) as String? ?? 'Artist';
++      final headerThumbs = _nav(header, [
++            'thumbnail',
++            'musicThumbnailRenderer',
++            'thumbnail',
++            'thumbnails'
++          ]) as List? ??
++          [];
++      final imageUrl = headerThumbs.lastOrNull?['url'] as String?;
++
++      // Find sections from singleColumnBrowseResultsRenderer
++      final tabs = _nav(response,
++          ['contents', 'singleColumnBrowseResultsRenderer', 'tabs']) as List?;
++
++      final tracks = <Map<String, dynamic>>[];
++
++      if (tabs != null) {
++        for (var tab in tabs) {
++          final sectionList = _nav(tab, [
++            'tabRenderer',
++            'content',
++            'sectionListRenderer',
++            'contents'
++          ]) as List?;
++          if (sectionList == null) continue;
++
++          for (var section in sectionList) {
++            // 1. musicShelfRenderer: flat song lists (top songs)
++            final musicShelf = section['musicShelfRenderer'];
++            if (musicShelf != null) {
++              final contents = musicShelf['contents'] as List? ?? [];
++              for (var item in contents) {
++                final renderer = item['musicResponsiveListItemRenderer'];
++                if (renderer == null) continue;
++                final track = _parseChannelTrack(
++                    renderer, channelId, artistName, imageUrl);
++                if (track != null) tracks.add(track);
++              }
++            }
++
++            // 2. musicCarouselShelfRenderer: carousel with two-row items
++            final carousel = section['musicCarouselShelfRenderer'];
++            if (carousel != null) {
++              final contents = carousel['contents'] as List? ?? [];
++              for (var item in contents) {
++                // Two-row items (songs, videos, albums)
++                final twoRow = item['musicTwoRowItemRenderer'];
++                if (twoRow != null) {
++                  final parsed = _parseTwoRowItem(twoRow);
++                  if (parsed != null && parsed['objectType'] == 'Track') {
++                    tracks.add({
++                      'id': parsed['id'],
++                      'uri': parsed['id'],
++                      'name': parsed['name'],
++                      'duration_ms': parsed['duration_ms'] ?? 0,
++                      'album': {
++                        'id': channelId,
++                        'name': artistName,
++                        'images': parsed['images'] ?? [],
++                      },
++                      'artists': parsed['artists'] ??
++                          [
++                            {'id': channelId, 'name': artistName}
++                          ],
++                    });
++                  }
++                }
++
++                // Also try flat list items inside carousels
++                final listItem = item['musicResponsiveListItemRenderer'];
++                if (listItem != null) {
++                  final track = _parseChannelTrack(
++                      listItem, channelId, artistName, imageUrl);
++                  if (track != null) tracks.add(track);
++                }
++              }
++            }
++          }
++        }
++      }
++
++      log('YTMusic artist $artistName: ${tracks.length} songs extracted',
++          name: 'YTMusic');
++
++      return {
++        'items': tracks,
++        'total': tracks.length,
++        'offset': 0,
++        'limit': tracks.length,
++      };
++    } catch (e) {
++      log('YTMusic parse artist error: $e', name: 'YTMusic');
++      return {'items': [], 'total': 0, 'offset': 0, 'limit': 0};
++    }
++  }
++
++  /// Parse a single track from a channel/artist musicResponsiveListItemRenderer
++  Map<String, dynamic>? _parseChannelTrack(Map<String, dynamic> renderer,
++      String channelId, String artistName, String? fallbackImageUrl) {
++    String? videoId;
++    videoId = renderer['playlistItemData']?['videoId'] as String?;
++    videoId ??= _nav(renderer, [
++      'overlay',
++      'musicItemThumbnailOverlayRenderer',
++      'content',
++      'musicPlayButtonRenderer',
++      'playNavigationEndpoint',
++      'watchEndpoint',
++      'videoId'
++    ]) as String?;
++    videoId ??= _nav(renderer, [
++      'flexColumns',
++      0,
++      'musicResponsiveListItemFlexColumnRenderer',
++      'text',
++      'runs',
++      0,
++      'navigationEndpoint',
++      'watchEndpoint',
++      'videoId'
++    ]) as String?;
++    if (videoId == null) return null;
++
++    final flexColumns = renderer['flexColumns'] as List? ?? [];
++    final trackName = _nav(flexColumns.firstOrNull, [
++          'musicResponsiveListItemFlexColumnRenderer',
++          'text',
++          'runs',
++          0,
++          'text'
++        ]) as String? ??
++        'Unknown';
++
++    // Artist from subtitle runs
++    String artist = artistName;
++    if (flexColumns.length > 1) {
++      final artistRuns = _nav(flexColumns[1], [
++            'musicResponsiveListItemFlexColumnRenderer',
++            'text',
++            'runs'
++          ]) as List? ??
++          [];
++      final names = <String>[];
++      for (var run in artistRuns) {
++        final browseId =
++            _nav(run, ['navigationEndpoint', 'browseEndpoint', 'browseId'])
++                as String?;
++        if (browseId != null && browseId.startsWith('UC')) {
++          names.add(run['text'] as String);
++        }
++      }
++      if (names.isNotEmpty) artist = names.join(', ');
++    }
++
++    // Duration from fixedColumns
++    int durationMs = 0;
++    final durationText = _nav(renderer, [
++      'fixedColumns',
++      0,
++      'musicResponsiveListItemFixedColumnRenderer',
++      'text',
++      'runs',
++      0,
++      'text'
++    ]) as String?;
++    if (durationText != null && RegExp(r'^\d+:\d+').hasMatch(durationText)) {
++      durationMs = _parseDuration(durationText);
++    }
++
++    final trackImages = _nav(renderer, [
++      'thumbnail',
++      'musicThumbnailRenderer',
++      'thumbnail',
++      'thumbnails'
++    ]) as List?;
++    final trackImageUrl =
++        trackImages?.lastOrNull?['url'] as String? ?? fallbackImageUrl;
++
++    return {
++      'id': videoId,
++      'uri': videoId,
++      'name': trackName,
++      'duration_ms': durationMs,
++      'album': {
++        'id': channelId,
++        'name': artistName,
++        'images': trackImageUrl != null
++            ? [
++                {'url': trackImageUrl}
++              ]
++            : [],
++      },
++      'artists': [
++        {'id': channelId, 'name': artist}
++      ],
++    };
++  }
++
++  Map<String, dynamic> _parsePlaylistContents(
++      Map<String, dynamic> data, String browseId) {
++    try {
++      // --- Extract header from multiple possible renderer types ---
++      // 1. musicDetailHeaderRenderer (standard playlists)
++      var header = data['header']?['musicDetailHeaderRenderer'];
++      // 2. Editable playlist header
++      header ??= data['header']?['musicEditablePlaylistDetailHeaderRenderer']
++          ?['header']?['musicDetailHeaderRenderer'];
++      // 3. musicImmersiveHeaderRenderer (albums)
++      header ??= data['header']?['musicImmersiveHeaderRenderer'];
++      // 4. musicVisualHeaderRenderer (some albums)
++      header ??= data['header']?['musicVisualHeaderRenderer'];
++      // 5. musicResponsiveHeaderRenderer (albums in twoColumn layout)
++      if (header == null) {
++        final twoCol = data['contents']?['twoColumnBrowseResultsRenderer'];
++        final headerSection = _nav(twoCol, [
++          'tabs',
++          0,
++          'tabRenderer',
++          'content',
++          'sectionListRenderer',
++          'contents',
++          0
++        ]);
++        header = headerSection?['musicResponsiveHeaderRenderer'] ??
++            headerSection?['musicEditablePlaylistDetailHeaderRenderer']
++                ?['header']?['musicResponsiveHeaderRenderer'];
++      }
++      // 6. Top-level musicResponsiveHeaderRenderer
++      header ??= data['header']?['musicResponsiveHeaderRenderer'];
++
++      final title =
++          _nav(header, ['title', 'runs', 0, 'text']) as String? ?? 'Playlist';
++
++      // Extract thumbnails from various header shapes
++      final thumbnails = _nav(header, [
++            'thumbnail',
++            'croppedSquareThumbnailRenderer',
++            'thumbnail',
++            'thumbnails'
++          ]) as List? ??
++          _nav(header, [
++            'thumbnail',
++            'musicThumbnailRenderer',
++            'thumbnail',
++            'thumbnails'
++          ]) as List? ??
++          _nav(header, [
++            'foregroundThumbnail',
++            'musicThumbnailRenderer',
++            'thumbnail',
++            'thumbnails'
++          ]) as List? ??
++          [];
++      final imageUrl = thumbnails.lastOrNull?['url'] as String?;
++
++      // --- Extract tracks from multiple possible response structures ---
++      List? contentsRaw;
++
++      // Path 1: singleColumn â†’ musicPlaylistShelfRenderer
++      contentsRaw = _nav(data, [
++        'contents',
++        'singleColumnBrowseResultsRenderer',
++        'tabs',
++        0,
++        'tabRenderer',
++        'content',
++        'sectionListRenderer',
++        'contents',
++        0,
++        'musicPlaylistShelfRenderer',
++        'contents'
++      ]) as List?;
++
++      // Path 2: singleColumn â†’ musicShelfRenderer (used by albums)
++      contentsRaw ??= _nav(data, [
++        'contents',
++        'singleColumnBrowseResultsRenderer',
++        'tabs',
++        0,
++        'tabRenderer',
++        'content',
++        'sectionListRenderer',
++        'contents',
++        0,
++        'musicShelfRenderer',
++        'contents'
++      ]) as List?;
++
++      // Path 3: twoColumn â†’ secondaryContents (community playlists)
++      if (contentsRaw == null) {
++        final secondaryContents = _nav(data, [
++          'contents',
++          'twoColumnBrowseResultsRenderer',
++          'secondaryContents',
++          'sectionListRenderer',
++          'contents'
++        ]) as List?;
++
++        if (secondaryContents != null) {
++          for (var section in secondaryContents) {
++            final shelf = section['musicPlaylistShelfRenderer'] ??
++                section['musicShelfRenderer'];
++            if (shelf != null && shelf['contents'] != null) {
++              contentsRaw = shelf['contents'] as List;
++              break;
++            }
++          }
++        }
++      }
++
++      // Path 4: twoColumn â†’ tabs (albums in twoColumn layout)
++      if (contentsRaw == null) {
++        final twoColTabs =
++            _nav(data, ['contents', 'twoColumnBrowseResultsRenderer', 'tabs'])
++                as List?;
++        if (twoColTabs != null) {
++          for (var tab in twoColTabs) {
++            final sectionList = _nav(tab, [
++              'tabRenderer',
++              'content',
++              'sectionListRenderer',
++              'contents'
++            ]) as List?;
++            if (sectionList == null) continue;
++            for (var section in sectionList) {
++              final shelf = section['musicShelfRenderer'] ??
++                  section['musicPlaylistShelfRenderer'];
++              if (shelf != null && shelf['contents'] != null) {
++                contentsRaw = shelf['contents'] as List;
++                break;
++              }
++            }
++            if (contentsRaw != null) break;
++          }
++        }
++      }
++
++      final tracks = <Map<String, dynamic>>[];
++      if (contentsRaw != null) {
++        for (var item in contentsRaw) {
++          final renderer = item['musicResponsiveListItemRenderer'];
++          if (renderer == null) continue;
++
++          // Extract videoId from multiple locations
++          String? videoId;
++          videoId = renderer['playlistItemData']?['videoId'] as String?;
++          videoId ??= _nav(renderer, [
++            'overlay',
++            'musicItemThumbnailOverlayRenderer',
++            'content',
++            'musicPlayButtonRenderer',
++            'playNavigationEndpoint',
++            'watchEndpoint',
++            'videoId'
++          ]) as String?;
++          if (videoId == null) continue;
++
++          final flexColumns = renderer['flexColumns'] as List? ?? [];
++          final trackName = _nav(flexColumns.firstOrNull, [
++                'musicResponsiveListItemFlexColumnRenderer',
++                'text',
++                'runs',
++                0,
++                'text'
++              ]) as String? ??
++              'Unknown';
++
++          String artist = '';
++          int durationMs = 0;
++          if (flexColumns.length > 1) {
++            final subRuns = _nav(flexColumns[1], [
++                  'musicResponsiveListItemFlexColumnRenderer',
++                  'text',
++                  'runs'
++                ]) as List? ??
++                [];
++            artist = subRuns
++                .where((r) =>
++                    r['navigationEndpoint'] != null &&
++                    _nav(r, [
++                          'navigationEndpoint',
++                          'browseEndpoint',
++                          'browseId'
++                        ])?.toString().startsWith('UC') ==
++                        true)
++                .map((r) => r['text'] as String)
++                .join(', ');
++            if (artist.isEmpty) {
++              artist = subRuns.firstOrNull?['text'] as String? ?? 'Unknown';
++            }
++          }
++
++          // Duration from fixedColumns (more reliable) or flex column runs
++          final durationText = _nav(renderer, [
++            'fixedColumns',
++            0,
++            'musicResponsiveListItemFixedColumnRenderer',
++            'text',
++            'runs',
++            0,
++            'text'
++          ]) as String?;
++          if (durationText != null &&
++              RegExp(r'^\d+:\d+').hasMatch(durationText)) {
++            durationMs = _parseDuration(durationText);
++          } else if (flexColumns.length > 1) {
++            final subRuns = _nav(flexColumns[1], [
++                  'musicResponsiveListItemFlexColumnRenderer',
++                  'text',
++                  'runs'
++                ]) as List? ??
++                [];
++            final durStr = subRuns.lastOrNull?['text'] as String?;
++            if (durStr != null && RegExp(r'^\d+:\d+').hasMatch(durStr)) {
++              durationMs = _parseDuration(durStr);
++            }
++          }
++
++          List? trackImages;
++          if (renderer.containsKey('thumbnail')) {
++            trackImages = _nav(renderer, [
++              'thumbnail',
++              'musicThumbnailRenderer',
++              'thumbnail',
++              'thumbnails'
++            ]) as List?;
++          }
++          final trackImageUrl =
++              trackImages?.lastOrNull?['url'] as String? ?? imageUrl;
++
++          tracks.add({
++            'id': videoId,
++            'uri': videoId,
++            'name': trackName,
++            'duration_ms': durationMs,
++            'album': {
++              'id': browseId,
++              'name': title,
++              'images': trackImageUrl != null
++                  ? [
++                      {'url': trackImageUrl}
++                    ]
++                  : [],
++            },
++            'artists': [
++              {'id': '', 'name': artist}
++            ],
++          });
++        }
++      }
++
++      log('YTMusic parsed ${tracks.length} tracks from $browseId',
++          name: 'YTMusic');
++
++      return {
++        'items': tracks,
++        'total': tracks.length,
++        'offset': 0,
++        'limit': tracks.length,
++      };
++    } catch (e) {
++      log('YTMusic parse playlist error: $e', name: 'YTMusic');
++      return {'items': [], 'total': 0, 'offset': 0, 'limit': 0};
++    }
++  }
++
+   /// Search for songs on YT Music
+   Future<List<Map<String, dynamic>>> searchSongs(String query) async {
+     await init();
+@@ -384,4 +1335,192 @@ class YTMusicService {
+ 
+     return songs;
+   }
++
++  /// Get watch playlist data for a video (matches ytmusicapi get_watch_playlist).
++  /// Returns Up Next tracks, playlistId, and browseIds for lyrics/related tabs.
++  Future<Map<String, dynamic>> getWatchPlaylist(String videoId,
++      {String? playlistId, int limit = 25}) async {
++    await init();
++
++    final body = <String, dynamic>{
++      'videoId': videoId,
++      'isAudioOnly': true,
++      'enablePersistentPlaylistPanel': true,
++      'tunerSettingValue': 'AUTOMIX_SETTING_NORMAL',
++      'playlistId': playlistId ?? 'RDAMVM$videoId',
++    };
++
++    final results = await _sendRequest('next', body);
++
++    final watchPlaylist = <String, dynamic>{
++      'tracks': <Map<String, dynamic>>[],
++      'playlistId': null,
++      'lyrics': null,
++      'related': null,
++    };
++
++    try {
++      final tabs = _nav(results, [
++        'contents',
++        'singleColumnMusicWatchNextResultsRenderer',
++        'tabbedRenderer',
++        'watchNextTabbedResultsRenderer',
++        'tabs',
++      ]) as List?;
++      if (tabs == null) return watchPlaylist;
++
++      // Extract lyrics and related browseIds from tab endpoints
++      for (int i = 0; i < tabs.length; i++) {
++        final tabRenderer = tabs[i]['tabRenderer'];
++        if (tabRenderer == null) continue;
++        final browseId =
++            _nav(tabRenderer, ['endpoint', 'browseEndpoint', 'browseId'])
++                as String?;
++        if (browseId == null) continue;
++        if (browseId.startsWith('MPLYt')) {
++          watchPlaylist['lyrics'] = browseId;
++        } else if (browseId.startsWith('MPRE') ||
++            browseId.contains('related')) {
++          watchPlaylist['related'] = browseId;
++        } else {
++          // The related tab usually is the last one with a browseId
++          watchPlaylist['related'] ??= browseId;
++        }
++      }
++
++      // Extract Up Next tracks from first tab (queue)
++      final queueContent = _nav(tabs.first, [
++        'tabRenderer',
++        'content',
++        'musicQueueRenderer',
++        'content',
++        'playlistPanelRenderer',
++      ]) as Map<String, dynamic>?;
++
++      if (queueContent != null) {
++        watchPlaylist['playlistId'] = queueContent['playlistId'] as String?;
++
++        final contents = queueContent['contents'] as List? ?? [];
++        int count = 0;
++        for (final item in contents) {
++          if (count >= limit) break;
++          final renderer = item['playlistPanelVideoRenderer'];
++          if (renderer == null) continue;
++
++          final vid = renderer['videoId'] as String?;
++          if (vid == null) continue;
++
++          final title =
++              _nav(renderer, ['title', 'runs', 0, 'text']) as String? ?? '';
++          final longText = _nav(renderer, ['longBylineText', 'runs']) as List?;
++          String artist = '';
++          if (longText != null) {
++            artist = longText.map((r) => r['text']).join('');
++          }
++          final thumbnails =
++              _nav(renderer, ['thumbnail', 'thumbnails']) as List?;
++          final thumbnail = thumbnails?.lastOrNull?['url'] as String?;
++          final lengthText =
++              _nav(renderer, ['lengthText', 'runs', 0, 'text']) as String?;
++          int durationMs = 0;
++          if (lengthText != null) durationMs = _parseDuration(lengthText);
++
++          watchPlaylist['tracks'].add({
++            'videoId': vid,
++            'title': title,
++            'artist': artist,
++            'thumbnail': thumbnail,
++            'duration_ms': durationMs,
++          });
++          count++;
++        }
++      }
++
++      log(
++          'YTMusic watchPlaylist: ${(watchPlaylist['tracks'] as List).length} tracks, '
++          'related=${watchPlaylist['related']}',
++          name: 'YTMusic');
++    } catch (e) {
++      log('getWatchPlaylist error: $e', name: 'YTMusic');
++    }
++    return watchPlaylist;
++  }
++
++  /// Get related content for a song (matches ytmusicapi get_song_related).
++  /// Uses the browseId from getWatchPlaylist['related'].
++  /// Returns sections: songs, playlists, artists, about.
++  Future<List<Map<String, dynamic>>> getSongRelated(String browseId) async {
++    await init();
++
++    final response = await _sendRequest('browse', {
++      'browseId': browseId,
++    });
++
++    final sections = <Map<String, dynamic>>[];
++
++    try {
++      final sectionList =
++          _nav(response, ['contents', 'sectionListRenderer', 'contents'])
++              as List?;
++      if (sectionList == null) return sections;
++
++      for (final section in sectionList) {
++        // Carousel shelf (songs, playlists, artists, albums)
++        final carousel = section['musicCarouselShelfRenderer'];
++        if (carousel != null) {
++          final headerRuns = _nav(carousel, [
++            'header',
++            'musicCarouselShelfBasicHeaderRenderer',
++            'title',
++            'runs'
++          ]) as List?;
++          final sectionTitle = headerRuns?.map((r) => r['text']).join('') ?? '';
++
++          final items = <Map<String, dynamic>>[];
++          final contents = carousel['contents'] as List? ?? [];
++          for (final item in contents) {
++            // Two-row items (songs, albums, playlists, artists)
++            final twoRow = item['musicTwoRowItemRenderer'];
++            if (twoRow != null) {
++              final parsed = _parseTwoRowItem(twoRow);
++              if (parsed != null) items.add(parsed);
++              continue;
++            }
++            // Responsive list items (flat songs)
++            final listItem = item['musicResponsiveListItemRenderer'];
++            if (listItem != null) {
++              final parsed = _parseFlatSong(listItem);
++              if (parsed != null) items.add(parsed);
++            }
++          }
++
++          sections.add({
++            'title': sectionTitle,
++            'contents': items,
++          });
++          continue;
++        }
++
++        // Description shelf (about the artist)
++        final descShelf = section['musicDescriptionShelfRenderer'];
++        if (descShelf != null) {
++          final title =
++              _nav(descShelf, ['header', 'runs', 0, 'text']) as String? ?? '';
++          final description =
++              _nav(descShelf, ['description', 'runs', 0, 'text']) as String? ??
++                  '';
++          sections.add({
++            'title': title,
++            'contents': description,
++          });
++        }
++      }
++
++      log('YTMusic songRelated: ${sections.length} sections', name: 'YTMusic');
++    } catch (e) {
++      log('getSongRelated error: $e', name: 'YTMusic');
++    }
++
++    return sections;
++  }
+ }
+diff --git a/lib/ui/screens/home_screen.dart b/lib/ui/screens/home_screen.dart
+index efd7abb..0562a37 100644
+--- a/lib/ui/screens/home_screen.dart
++++ b/lib/ui/screens/home_screen.dart
+@@ -1,8 +1,10 @@
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:cached_network_image/cached_network_image.dart';
+ import '../theme/glass_theme.dart';
+ import '../../providers.dart';
+ import '../../models/home_section.dart';
++import '../../models/track.dart';
+ import '../widgets/animated_error_widget.dart';
+ import 'settings_screen.dart';
+ import 'playlist_detail_screen.dart';
+@@ -32,13 +34,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
+     });
+ 
+     try {
+-      final spotifyService = ref.read(spotifyGqlProvider);
+-      final sectionsData = await spotifyService.getHome();
++      final authService = ref.read(authServiceProvider);
++      final creds = authService.credentials;
++
++      List<dynamic> sectionsData;
++
++      if (creds?.sapisid != null && creds?.cookieString != null) {
++        // Fetch from YT Music API
++        final ytMusicService = ref.read(ytMusicServiceProvider);
++        sectionsData =
++            await ytMusicService.getHome(creds!.sapisid!, creds.cookieString!);
++      } else {
++        // Fetch from Spotify GraphQL
++        final spotifyService = ref.read(spotifyGqlProvider);
++        sectionsData = await spotifyService.getHome();
++      }
+ 
+       if (mounted) {
+         setState(() {
+-          _homeSections =
+-              sectionsData.map((data) => HomeSection.fromJson(data)).toList();
++          _homeSections = sectionsData
++              .map((data) => HomeSection.fromJson(data as Map<String, dynamic>))
++              .toList();
+           _isLoadingHome = false;
+         });
+       }
+@@ -231,10 +247,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
+                   ],
+                 ),
+                 child: item.imageUrl != null
+-                    ? Image.network(
+-                        item.imageUrl!,
++                    ? CachedNetworkImage(
++                        imageUrl: item.imageUrl!,
++                        httpHeaders: const {
++                          'User-Agent':
++                              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
++                        },
+                         fit: BoxFit.cover,
+-                        errorBuilder: (_, __, ___) => _buildPlaceholder(item),
++                        placeholder: (_, __) => Container(
++                          color: Colors.grey[800],
++                          child: const Center(
++                            child: SizedBox(
++                              width: 24,
++                              height: 24,
++                              child: CircularProgressIndicator(
++                                strokeWidth: 2,
++                                color: Colors.white30,
++                              ),
++                            ),
++                          ),
++                        ),
++                        errorWidget: (_, __, ___) => _buildPlaceholder(item),
+                       )
+                     : _buildPlaceholder(item),
+               ),
+@@ -252,7 +285,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
+               overflow: TextOverflow.ellipsis,
+             ),
+             // Subtitle
+-            if (item.owner != null)
++            if (item.description != null && item.description!.isNotEmpty)
++              Text(
++                item.description!,
++                style: const TextStyle(
++                  color: GlassTheme.textSecondary,
++                  fontSize: 12,
++                ),
++                maxLines: 1,
++                overflow: TextOverflow.ellipsis,
++              )
++            else if (item.owner != null)
+               Text(
+                 item.owner!.displayName,
+                 style: const TextStyle(
+@@ -289,23 +332,36 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
+         return Icons.album;
+       case 'artist':
+         return Icons.person;
++      case 'track':
++        return Icons.music_note;
+       default:
+         return Icons.music_note;
+     }
+   }
+ 
+   void _onItemTap(HomeSectionItem item) {
+-    // Navigate to playlist/album detail screen
+-    Navigator.push(
+-      context,
+-      MaterialPageRoute(
+-        builder: (_) => PlaylistDetailScreen(
+-          playlistId: item.uri,
+-          playlistName: item.name,
+-          imageUrl: item.imageUrl,
++    if (item.objectType == 'Track') {
++      final audioPlayer = ref.read(audioPlayerProvider);
++      final track = Track(
++        id: item.id,
++        name: item.name,
++        artistName: item.description ?? '',
++        albumArtUrl: item.imageUrl,
++      );
++      audioPlayer.playYouTubeVideo(item.uri, item.name, track: track);
++    } else {
++      // For playlists, albums — navigate to detail screen
++      Navigator.push(
++        context,
++        MaterialPageRoute(
++          builder: (_) => PlaylistDetailScreen(
++            playlistId: item.uri,
++            playlistName: item.name,
++            imageUrl: item.imageUrl,
++          ),
+         ),
+-      ),
+-    );
++      );
++    }
+   }
+ }
+ 
+diff --git a/lib/ui/screens/mobile_login_screen.dart b/lib/ui/screens/mobile_login_screen.dart
+index 1e76ff0..02e06e9 100644
+--- a/lib/ui/screens/mobile_login_screen.dart
++++ b/lib/ui/screens/mobile_login_screen.dart
+@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
+ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+ 
+ class MobileLoginScreen extends StatefulWidget {
+-  const MobileLoginScreen({super.key});
++  final bool isSpotify;
++  const MobileLoginScreen({super.key, this.isSpotify = true});
+ 
+   @override
+   State<MobileLoginScreen> createState() => _MobileLoginScreenState();
+@@ -16,11 +17,15 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
+   @override
+   Widget build(BuildContext context) {
+     return Scaffold(
+-      appBar: AppBar(title: const Text("Spotify Login")),
++      appBar: AppBar(
++          title:
++              Text(widget.isSpotify ? "Spotify Login" : "YouTube Music Login")),
+       body: InAppWebView(
+         key: webViewKey,
+         initialUrlRequest: URLRequest(
+-          url: WebUri("https://accounts.spotify.com/en/login"),
++          url: WebUri(widget.isSpotify
++              ? "https://accounts.spotify.com/en/login"
++              : "https://music.youtube.com"),
+         ),
+         initialSettings: InAppWebViewSettings(
+           userAgent:
+@@ -32,7 +37,8 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
+         onLoadStop: (controller, url) async {
+           if (_isDone) return;
+ 
+-          if (url != null &&
++          if (widget.isSpotify &&
++              url != null &&
+               url.toString().startsWith("https://accounts.spotify.com") &&
+               url.toString().contains("/status")) {
+             // Get all cookies from open.spotify.com as well
+@@ -71,6 +77,33 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
+                 'sp_t': spT, // May be null if not captured
+               });
+             }
++          } else if (!widget.isSpotify &&
++              url != null &&
++              url.toString().contains("music.youtube.com")) {
++            final cookieManager = CookieManager.instance();
++
++            // Get cookies for youtube
++            final cookies = await cookieManager.getCookies(url: url);
++
++            String? sapisid;
++            String cookieString = "";
++
++            for (var cookie in cookies) {
++              cookieString += "${cookie.name}=${cookie.value}; ";
++              if (cookie.name == "SAPISID") sapisid = cookie.value;
++            }
++
++            print(
++                "Cookies captured - SAPISID: ${sapisid != null}, All cookies length: ${cookieString.length}");
++
++            // Login is successful if we have SAPISID
++            if (sapisid != null && mounted && !_isDone) {
++              _isDone = true;
++              Navigator.of(context).pop({
++                'sapisid': sapisid,
++                'cookie_string': cookieString,
++              });
++            }
+           }
+         },
+       ),
+diff --git a/lib/ui/screens/player_screen.dart b/lib/ui/screens/player_screen.dart
+index ae66086..4997534 100644
+--- a/lib/ui/screens/player_screen.dart
++++ b/lib/ui/screens/player_screen.dart
+@@ -252,7 +252,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
+     );
+   }
+ 
++  /// Upgrade a YT Music thumbnail URL to high resolution for the player screen.
++  String _getHighResThumbnail(String url) {
++    // YT Music URLs: =w60-h60, =w226-h226, =s576 etc.
++    // Replace with large size for full-screen player display
++    final upgraded = url
++        .replaceAll(RegExp(r'=w\d+-h\d+-'), '=w544-h544-')
++        .replaceAll(RegExp(r'=s\d+'), '=s544');
++    return upgraded;
++  }
++
+   Widget _buildAlbumArtImage(double artSize, String? artUrl, bool isLoading) {
++    final highResUrl = artUrl != null ? _getHighResThumbnail(artUrl) : null;
++
+     return Stack(
+       alignment: Alignment.center,
+       children: [
+@@ -271,12 +283,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
+           ),
+           child: ClipRRect(
+             borderRadius: BorderRadius.circular(8),
+-            child: artUrl != null
++            child: highResUrl != null
+                 ? Image.network(
+-                    artUrl,
++                    highResUrl,
+                     fit: BoxFit.cover,
+                     width: artSize,
+                     height: artSize,
++                    cacheWidth: 544,
+                     errorBuilder: (_, __, ___) => _buildDefaultArt(),
+                   )
+                 : _buildDefaultArt(),
+@@ -790,9 +803,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
+         if (index == 0) {
+           return Padding(
+             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+-            child: Text(
+-              '${queue.length} tracks in queue • Tap to play',
+-              style: TextStyle(color: Colors.grey[500], fontSize: 12),
++            child: Row(
++              mainAxisAlignment: MainAxisAlignment.spaceBetween,
++              children: [
++                Text(
++                  '${queue.length} tracks in queue',
++                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
++                ),
++                GestureDetector(
++                  onTap: () {
++                    audioPlayer.clearQueue();
++                    if (mounted) {
++                      ScaffoldMessenger.of(context).showSnackBar(
++                        const SnackBar(content: Text('Queue cleared')),
++                      );
++                      setState(() {});
++                    }
++                  },
++                  child: Row(
++                    mainAxisSize: MainAxisSize.min,
++                    children: [
++                      Icon(Icons.delete_sweep,
++                          color: Colors.grey[500], size: 16),
++                      const SizedBox(width: 4),
++                      Text(
++                        'Clear',
++                        style: TextStyle(color: Colors.grey[500], fontSize: 12),
++                      ),
++                    ],
++                  ),
++                ),
++              ],
+             ),
+           );
+         }
+@@ -1128,6 +1169,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
+   Future<void> _searchLyrics(String query) async {
+     if (query.isEmpty) return;
+ 
++    // Dismiss keyboard
++    FocusScope.of(context).unfocus();
++
+     setState(() => _isLoadingLyrics = true);
+ 
+     final results = await _lyricsService.searchLyrics(query);
+diff --git a/lib/ui/screens/playlist_detail_screen.dart b/lib/ui/screens/playlist_detail_screen.dart
+index d57226c..d5e8c6d 100644
+--- a/lib/ui/screens/playlist_detail_screen.dart
++++ b/lib/ui/screens/playlist_detail_screen.dart
+@@ -64,12 +64,22 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
+         try {
+           // Use appropriate API based on type
+           final Map<String, dynamic> result;
+-          if (isAlbum) {
+-            result = await spotifyService.getAlbumTracks(id,
+-                offset: offset, limit: limit);
++
++          final authService = ref.read(authServiceProvider);
++          final creds = authService.credentials;
++
++          if (creds?.sapisid != null && creds?.cookieString != null) {
++            final ytMusicService = ref.read(ytMusicServiceProvider);
++            result = await ytMusicService.getPlaylist(id,
++                sapisid: creds!.sapisid, cookieString: creds.cookieString);
+           } else {
+-            result = await spotifyService.getPlaylistTracks(id,
+-                offset: offset, limit: limit);
++            if (isAlbum) {
++              result = await spotifyService.getAlbumTracks(id,
++                  offset: offset, limit: limit);
++            } else {
++              result = await spotifyService.getPlaylistTracks(id,
++                  offset: offset, limit: limit);
++            }
+           }
+ 
+           final trackItems = result['items'];
+@@ -97,6 +107,33 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
+         }
+       }
+ 
++      // Fallback: If no tracks were loaded from the API (due to error/offline),
++      // try to recover them from the local LibraryService.
++      if (allTracks.isEmpty) {
++        print(
++            '⚠️ API fetch failed or empty, checking local LibraryService for offline tracks...');
++        final savedItem = libraryService.getItem(widget.playlistId);
++        if (savedItem != null &&
++            savedItem.tracks != null &&
++            savedItem.tracks!.isNotEmpty) {
++          allTracks = List.from(savedItem.tracks!);
++          print('📦 Loaded ${allTracks.length} tracks from local storage');
++
++          if (mounted) {
++            setState(() {
++              _tracks = List.from(allTracks);
++              _totalTracks = allTracks.length;
++              _isLoading = false;
++              _isLoadingMore = false;
++            });
++          }
++        } else {
++          // Throw exception so the catch block handles it
++          throw Exception(
++              'No tracks found online and no offline copy available');
++        }
++      }
++
+       print(
+           '✅ Loaded ${allTracks.length} tracks from ${isAlbum ? 'album' : 'playlist'}');
+     } catch (e) {
+@@ -130,6 +167,7 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
+       name: widget.playlistName,
+       type: widget.playlistId.contains(':album:') ? 'Album' : 'Playlist',
+       imageUrl: widget.imageUrl,
++      tracks: _tracks,
+     );
+     final isSaved = await libraryService.toggle(item);
+     if (mounted) {
+diff --git a/lib/ui/screens/settings_screen.dart b/lib/ui/screens/settings_screen.dart
+index 45cedb1..11106ad 100644
+--- a/lib/ui/screens/settings_screen.dart
++++ b/lib/ui/screens/settings_screen.dart
+@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
+ import '../../providers.dart';
+ import '../../services/settings_service.dart';
+ import '../../services/audio_cache_service.dart';
++import '../../services/spotify_auth_service.dart';
+ import 'splash_screen.dart';
+ 
+ /// Settings screen for app preferences
+@@ -20,6 +21,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+   PreferredAudioSource _audioSource = PreferredAudioSource.ytmusic;
+   String _audioQuality = 'High';
+   bool _autoPlay = true;
++  bool _endlessPlayback = true;
+   bool _cacheEnabled = true;
+   int _cacheSizeLimitMB = 500;
+   double _currentCacheSizeMB = 0;
+@@ -36,6 +38,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+     final source = await settingsService.getAudioSource();
+     final quality = await settingsService.getAudioQuality();
+     final autoPlay = await settingsService.getAutoPlay();
++    final endlessPlayback = await settingsService.getEndlessPlayback();
+     final cacheEnabled = await settingsService.getCacheEnabled();
+     final cacheSizeLimit = await settingsService.getCacheSizeLimit();
+     final currentCacheSize = await audioCacheService.getCacheSizeMB();
+@@ -58,6 +61,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+         _audioSource = source;
+         _audioQuality = quality;
+         _autoPlay = autoPlay;
++        _endlessPlayback = endlessPlayback;
+         _cacheEnabled = cacheEnabled;
+         _cacheSizeLimitMB = cacheSizeLimit;
+         _currentCacheSizeMB = currentCacheSize;
+@@ -83,7 +87,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+   @override
+   Widget build(BuildContext context) {
+     final auth = ref.watch(authServiceProvider);
+-    final isLoggedIn = auth.isAuthenticated;
+ 
+     return Scaffold(
+       backgroundColor: Colors.black,
+@@ -109,7 +112,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+                   left: 16, right: 16, top: 16, bottom: 140),
+               children: [
+                 _buildSectionTitle('Account'),
+-                _buildAccountCard(isLoggedIn),
++                _buildAccountCard(auth),
+                 const SizedBox(height: 24),
+                 _buildSectionTitle('Audio Source'),
+                 _buildAudioSourceCard(),
+@@ -118,7 +121,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+                 _buildQualityCard(),
+                 const SizedBox(height: 24),
+                 _buildSectionTitle('Playback'),
+-                _buildPlaybackCard(),
++                _buildPlaybackCard(auth),
+                 const SizedBox(height: 24),
+                 _buildSectionTitle('Cache'),
+                 _buildCacheCard(),
+@@ -133,7 +136,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+     );
+   }
+ 
+-  Widget _buildAccountCard(bool isLoggedIn) {
++  Widget _buildAccountCard(final dynamic auth) {
++    final bool isLoggedIn = auth.isAuthenticated;
++    final bool isYouTube = auth.credentials?.sapisid != null;
++    final Color brandColor =
++        isYouTube ? const Color(0xFFFF0000) : const Color(0xFF1DB954);
++    final String serviceName = isYouTube ? 'YouTube Music' : 'Spotify';
++
+     return Container(
+       padding: const EdgeInsets.all(16),
+       decoration: BoxDecoration(
+@@ -149,8 +158,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+                 width: 48,
+                 height: 48,
+                 decoration: BoxDecoration(
+-                  color:
+-                      isLoggedIn ? const Color(0xFF1DB954) : Colors.grey[700],
++                  color: isLoggedIn ? brandColor : Colors.grey[700],
+                   borderRadius: BorderRadius.circular(24),
+                 ),
+                 child: Icon(
+@@ -164,7 +172,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+                   crossAxisAlignment: CrossAxisAlignment.start,
+                   children: [
+                     Text(
+-                      isLoggedIn ? 'Spotify Connected' : 'Not Logged In',
++                      isLoggedIn ? '$serviceName Connected' : 'Not Logged In',
+                       style: const TextStyle(
+                         color: Colors.white,
+                         fontSize: 16,
+@@ -193,9 +201,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+               child: OutlinedButton.icon(
+                 onPressed: _logout,
+                 icon: const Icon(Icons.logout, color: Colors.red),
+-                label: const Text(
+-                  'Logout from Spotify',
+-                  style: TextStyle(color: Colors.red),
++                label: Text(
++                  'Logout from $serviceName',
++                  style: const TextStyle(color: Colors.red),
+                 ),
+                 style: OutlinedButton.styleFrom(
+                   side: const BorderSide(color: Colors.red),
+@@ -355,29 +363,73 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+     );
+   }
+ 
+-  Widget _buildPlaybackCard() {
++  Widget _buildPlaybackCard(SpotifyAuthService auth) {
++    final isYtMusicLoggedIn = auth.credentials?.sapisid != null;
++
+     return Container(
+       decoration: BoxDecoration(
+         color: Colors.white.withOpacity(0.08),
+         borderRadius: BorderRadius.circular(16),
+         border: Border.all(color: Colors.white.withOpacity(0.1)),
+       ),
+-      child: SwitchListTile(
+-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+-        title: const Text(
+-          'Auto-play next track',
+-          style: TextStyle(color: Colors.white),
+-        ),
+-        subtitle: Text(
+-          'Automatically play related tracks',
+-          style: TextStyle(color: Colors.grey[500], fontSize: 12),
+-        ),
+-        value: _autoPlay,
+-        activeColor: const Color(0xFF1DB954),
+-        onChanged: (value) async {
+-          setState(() => _autoPlay = value);
+-          await settingsService.setAutoPlay(value);
+-        },
++      child: Column(
++        children: [
++          SwitchListTile(
++            contentPadding:
++                const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
++            title: const Text(
++              'Auto-play next track',
++              style: TextStyle(color: Colors.white),
++            ),
++            subtitle: Text(
++              'Automatically play related tracks',
++              style: TextStyle(color: Colors.grey[500], fontSize: 12),
++            ),
++            value: _autoPlay,
++            activeColor: const Color(0xFF1DB954),
++            onChanged: (value) async {
++              setState(() => _autoPlay = value);
++              await settingsService.setAutoPlay(value);
++            },
++          ),
++          if (isYtMusicLoggedIn) ...[
++            Divider(height: 1, color: Colors.white.withOpacity(0.1)),
++            SwitchListTile(
++              contentPadding:
++                  const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
++              secondary: Container(
++                width: 40,
++                height: 40,
++                decoration: BoxDecoration(
++                  gradient: _endlessPlayback
++                      ? const LinearGradient(
++                          colors: [Color(0xFFFF0000), Color(0xFFCC0000)],
++                        )
++                      : null,
++                  color:
++                      _endlessPlayback ? null : Colors.white.withOpacity(0.1),
++                  borderRadius: BorderRadius.circular(10),
++                ),
++                child: const Icon(Icons.all_inclusive,
++                    color: Colors.white, size: 20),
++              ),
++              title: const Text(
++                'Endless Playback',
++                style: TextStyle(color: Colors.white),
++              ),
++              subtitle: Text(
++                'Auto-queue related songs from YT Music when queue ends',
++                style: TextStyle(color: Colors.grey[500], fontSize: 12),
++              ),
++              value: _endlessPlayback,
++              activeColor: const Color(0xFFFF0000),
++              onChanged: (value) async {
++                setState(() => _endlessPlayback = value);
++                await settingsService.setEndlessPlayback(value);
++              },
++            ),
++          ],
++        ],
+       ),
+     );
+   }
+diff --git a/lib/ui/screens/splash_screen.dart b/lib/ui/screens/splash_screen.dart
+index 2904166..914d471 100644
+--- a/lib/ui/screens/splash_screen.dart
++++ b/lib/ui/screens/splash_screen.dart
+@@ -6,7 +6,7 @@ import 'main_shell.dart';
+ import 'mobile_login_screen.dart';
+ 
+ /// Splash screen — modern Musicify-inspired design
+-/// Deep gradient + glowing green orb + circular logo + clean buttons
++
+ class SplashScreen extends ConsumerStatefulWidget {
+   const SplashScreen({super.key});
+ 
+@@ -78,7 +78,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
+     try {
+       final cookies = await Navigator.push(
+         context,
+-        MaterialPageRoute(builder: (_) => const MobileLoginScreen()),
++        MaterialPageRoute(
++            builder: (_) => const MobileLoginScreen(isSpotify: true)),
+       );
+ 
+       if (cookies != null && cookies is Map<String, String?>) {
+@@ -101,6 +102,34 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
+     }
+   }
+ 
++  Future<void> _loginWithYouTubeMusic() async {
++    try {
++      final credentials = await Navigator.push(
++        context,
++        MaterialPageRoute(
++            builder: (_) => const MobileLoginScreen(isSpotify: false)),
++      );
++
++      if (credentials != null && credentials is Map<String, dynamic>) {
++        setState(() => _showLoginOption = false); // show spinner
++        final auth = ref.read(authServiceProvider);
++        await auth.authenticateWithCookies(credentials.cast<String, String?>());
++        _navigateToHome();
++      }
++    } catch (e) {
++      print('Login error: $e');
++      if (mounted) {
++        setState(() => _showLoginOption = true);
++        ScaffoldMessenger.of(context).showSnackBar(
++          SnackBar(
++            content: Text('Login failed: $e'),
++            backgroundColor: Colors.red[700],
++          ),
++        );
++      }
++    }
++  }
++
+   Future<void> _continueAsGuest() async {
+     await settingsService.setGuestMode(true);
+     if (!mounted) return;
+@@ -267,77 +296,60 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
+   Widget _buildActions() {
+     return Column(
+       children: [
+-        // ── Login with Spotify (outlined style, like social buttons) ──
++        // ── Login with Spotify ──
+         _buildOutlinedButton(
+           label: 'Login with Spotify',
+-          icon: Icons.music_note_outlined,
++          icon: Icons.library_music_rounded,
++          iconColor: const Color(0xFF1DB954),
+           onTap: _loginWithSpotify,
+         ),
+ 
+         const SizedBox(height: 12),
+ 
+-        // ── Continue as Guest (outlined) ──
+-        _buildOutlinedButton(
+-          label: 'Continue as Guest',
+-          icon: Icons.headphones_outlined,
+-          onTap: _continueAsGuest,
+-        ),
+-
+-        const SizedBox(height: 16),
+-
+-        // ── Primary "Log in" ──  (not needed since we have Login with Spotify)
+-        // Instead, use primary green for Spotify
+-        // But let's keep the design with a prominent green button
++        // ── Login with YouTube Music ──
+         SizedBox(
+           width: double.infinity,
+           height: 52,
+           child: ElevatedButton(
+-            onPressed: _loginWithSpotify,
++            onPressed: _loginWithYouTubeMusic,
+             style: ElevatedButton.styleFrom(
+-              backgroundColor: _primary,
+-              foregroundColor: const Color(0xFF112117),
++              backgroundColor: const Color(0xFFFF0000),
++              foregroundColor: Colors.white,
+               elevation: 0,
+               shape: RoundedRectangleBorder(
+                 borderRadius: BorderRadius.circular(9999),
+               ),
+-              shadowColor: _primary.withOpacity(0.3),
++              shadowColor: const Color(0xFFFF0000).withOpacity(0.3),
++              padding: const EdgeInsets.symmetric(horizontal: 24),
+             ),
+-            child: const Text(
+-              'Log in',
+-              style: TextStyle(
+-                fontWeight: FontWeight.bold,
+-                fontSize: 16,
+-              ),
++            child: Row(
++              mainAxisAlignment: MainAxisAlignment.center,
++              children: [
++                const Icon(Icons.play_circle_fill,
++                    size: 22, color: Colors.white),
++                const SizedBox(width: 10),
++                const Text(
++                  'Login with YouTube Music',
++                  style: TextStyle(
++                    fontWeight: FontWeight.bold,
++                    fontSize: 16,
++                  ),
++                ),
++              ],
+             ),
+           ),
+         ),
+ 
+-        const SizedBox(height: 20),
++        const SizedBox(height: 16),
+ 
+-        // ── Sign up link ──
+-        Row(
+-          mainAxisAlignment: MainAxisAlignment.center,
+-          children: [
+-            Text(
+-              "Don't have Spotify? ",
+-              style: TextStyle(
+-                color: Colors.grey[500],
+-                fontSize: 13,
+-              ),
+-            ),
+-            GestureDetector(
+-              onTap: _continueAsGuest,
+-              child: const Text(
+-                'Use as Guest',
+-                style: TextStyle(
+-                  color: Colors.white,
+-                  fontWeight: FontWeight.bold,
+-                  fontSize: 13,
+-                ),
+-              ),
+-            ),
+-          ],
++        // ── Continue as Guest ──
++        _buildOutlinedButton(
++          label: 'Continue as Guest',
++          icon: Icons.headphones_outlined,
++          onTap: _continueAsGuest,
+         ),
++
++        const SizedBox(height: 20),
+       ],
+     );
+   }
+@@ -346,6 +358,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
+     required String label,
+     required IconData icon,
+     required VoidCallback onTap,
++    Color? iconColor,
+   }) {
+     return SizedBox(
+       width: double.infinity,
+@@ -358,17 +371,13 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
+             borderRadius: BorderRadius.circular(9999),
+           ),
+           foregroundColor: Colors.white,
++          padding: const EdgeInsets.symmetric(horizontal: 24),
+         ),
+-        child: Stack(
+-          alignment: Alignment.center,
++        child: Row(
++          mainAxisAlignment: MainAxisAlignment.center,
+           children: [
+-            Align(
+-              alignment: Alignment.centerLeft,
+-              child: Padding(
+-                padding: const EdgeInsets.only(left: 4),
+-                child: Icon(icon, size: 20, color: Colors.white),
+-              ),
+-            ),
++            Icon(icon, size: 20, color: iconColor ?? Colors.white),
++            const SizedBox(width: 10),
+             Text(
+               label,
+               style: const TextStyle(
+diff --git a/pubspec.lock b/pubspec.lock
+index a2f95fe..f199206 100644
+--- a/pubspec.lock
++++ b/pubspec.lock
+@@ -161,6 +161,30 @@ packages:
+       url: "https://pub.dev"
+     source: hosted
+     version: "8.12.1"
++  cached_network_image:
++    dependency: "direct main"
++    description:
++      name: cached_network_image
++      sha256: "7c1183e361e5c8b0a0f21a28401eecdbde252441106a9816400dd4c2b2424916"
++      url: "https://pub.dev"
++    source: hosted
++    version: "3.4.1"
++  cached_network_image_platform_interface:
++    dependency: transitive
++    description:
++      name: cached_network_image_platform_interface
++      sha256: "35814b016e37fbdc91f7ae18c8caf49ba5c88501813f73ce8a07027a395e2829"
++      url: "https://pub.dev"
++    source: hosted
++    version: "4.1.1"
++  cached_network_image_web:
++    dependency: transitive
++    description:
++      name: cached_network_image_web
++      sha256: "980842f4e8e2535b8dbd3d5ca0b1f0ba66bf61d14cc3a17a9b4788a3685ba062"
++      url: "https://pub.dev"
++    source: hosted
++    version: "1.3.1"
+   characters:
+     dependency: transitive
+     description:
+@@ -218,7 +242,7 @@ packages:
+     source: hosted
+     version: "0.3.5+1"
+   crypto:
+-    dependency: transitive
++    dependency: "direct main"
+     description:
+       name: crypto
+       sha256: c8ea0233063ba03258fbcf2ca4d6dadfefe14f02fab57702265467a19f27fadf
+@@ -712,6 +736,14 @@ packages:
+       url: "https://pub.dev"
+     source: hosted
+     version: "2.0.5"
++  octo_image:
++    dependency: transitive
++    description:
++      name: octo_image
++      sha256: "34faa6639a78c7e3cbe79be6f9f96535867e879748ade7d17c9b1ae7536293bd"
++      url: "https://pub.dev"
++    source: hosted
++    version: "2.1.0"
+   open_filex:
+     dependency: "direct main"
+     description:
+diff --git a/pubspec.yaml b/pubspec.yaml
+index 8abca4b..7e08a86 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -48,6 +48,8 @@ dependencies:
+   file_picker: ^8.0.0
+   open_filex: ^4.3.4
+   home_widget: ^0.9.0
++  crypto: ^3.0.7
++  cached_network_image: ^3.4.1
+ 
+ dev_dependencies:
+   flutter_test:

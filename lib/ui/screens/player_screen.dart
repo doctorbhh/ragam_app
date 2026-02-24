@@ -252,7 +252,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  /// Upgrade a YT Music thumbnail URL to high resolution for the player screen.
+  String _getHighResThumbnail(String url) {
+    // YT Music URLs: =w60-h60, =w226-h226, =s576 etc.
+    // Replace with large size for full-screen player display
+    final upgraded = url
+        .replaceAll(RegExp(r'=w\d+-h\d+-'), '=w544-h544-')
+        .replaceAll(RegExp(r'=s\d+'), '=s544');
+    return upgraded;
+  }
+
   Widget _buildAlbumArtImage(double artSize, String? artUrl, bool isLoading) {
+    final highResUrl = artUrl != null ? _getHighResThumbnail(artUrl) : null;
+
     return Stack(
       alignment: Alignment.center,
       children: [
@@ -271,12 +283,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(8),
-            child: artUrl != null
+            child: highResUrl != null
                 ? Image.network(
-                    artUrl,
+                    highResUrl,
                     fit: BoxFit.cover,
                     width: artSize,
                     height: artSize,
+                    cacheWidth: 544,
                     errorBuilder: (_, __, ___) => _buildDefaultArt(),
                   )
                 : _buildDefaultArt(),
@@ -790,9 +803,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (index == 0) {
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Text(
-              '${queue.length} tracks in queue • Tap to play',
-              style: TextStyle(color: Colors.grey[500], fontSize: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  '${queue.length} tracks in queue',
+                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                ),
+                GestureDetector(
+                  onTap: () {
+                    audioPlayer.clearQueue();
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Queue cleared')),
+                      );
+                      setState(() {});
+                    }
+                  },
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.delete_sweep,
+                          color: Colors.grey[500], size: 16),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Clear',
+                        style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           );
         }
@@ -1127,6 +1168,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _searchLyrics(String query) async {
     if (query.isEmpty) return;
+
+    // Dismiss keyboard
+    FocusScope.of(context).unfocus();
 
     setState(() => _isLoadingLyrics = true);
 

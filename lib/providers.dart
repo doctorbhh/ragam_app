@@ -3,6 +3,7 @@ import 'services/spotify_auth_service.dart';
 import 'services/spotify_gql_service.dart';
 import 'services/audio_player_service.dart';
 import 'services/youtube_service.dart';
+import 'services/ytmusic_service.dart';
 
 /// Spotify Auth Service Provider
 final authServiceProvider = Provider<SpotifyAuthService>((ref) {
@@ -22,6 +23,11 @@ final youtubeServiceProvider = Provider<YouTubeService>((ref) {
   final service = YouTubeService();
   ref.onDispose(() => service.dispose());
   return service;
+});
+
+/// YouTube Music API Provider
+final ytMusicServiceProvider = Provider<YTMusicService>((ref) {
+  return YTMusicService();
 });
 
 /// Audio Player Provider - ChangeNotifier for reactive UI updates

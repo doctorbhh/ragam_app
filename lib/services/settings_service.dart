@@ -12,6 +12,7 @@ class SettingsService {
   static const String _keyCacheSizeLimit = 'cache_size_limit_mb';
   static const String _keyDownloadPath = 'download_path';
   static const String _keyGuestMode = 'guest_mode';
+  static const String _keyEndlessPlayback = 'endless_playback';
 
   SharedPreferences? _prefs;
 
@@ -133,6 +134,20 @@ class SettingsService {
   Future<void> setGuestMode(bool value) async {
     await init();
     await _prefs?.setBool(_keyGuestMode, value);
+  }
+
+  // ==================== ENDLESS PLAYBACK ====================
+
+  /// Get endless playback enabled (default: true)
+  Future<bool> getEndlessPlayback() async {
+    await init();
+    return _prefs?.getBool(_keyEndlessPlayback) ?? true;
+  }
+
+  /// Set endless playback
+  Future<void> setEndlessPlayback(bool value) async {
+    await init();
+    await _prefs?.setBool(_keyEndlessPlayback, value);
   }
 }
 

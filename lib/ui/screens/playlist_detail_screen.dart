@@ -64,12 +64,22 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
         try {
           // Use appropriate API based on type
           final Map<String, dynamic> result;
-          if (isAlbum) {
-            result = await spotifyService.getAlbumTracks(id,
-                offset: offset, limit: limit);
+
+          final authService = ref.read(authServiceProvider);
+          final creds = authService.credentials;
+
+          if (creds?.sapisid != null && creds?.cookieString != null) {
+            final ytMusicService = ref.read(ytMusicServiceProvider);
+            result = await ytMusicService.getPlaylist(id,
+                sapisid: creds!.sapisid, cookieString: creds.cookieString);
           } else {
-            result = await spotifyService.getPlaylistTracks(id,
-                offset: offset, limit: limit);
+            if (isAlbum) {
+              result = await spotifyService.getAlbumTracks(id,
+                  offset: offset, limit: limit);
+            } else {
+              result = await spotifyService.getPlaylistTracks(id,
+                  offset: offset, limit: limit);
+            }
           }
 
           final trackItems = result['items'];
@@ -94,6 +104,33 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
         } catch (e) {
           print('⚠️ Error in pagination loop: $e');
           hasMore = false;
+        }
+      }
+
+      // Fallback: If no tracks were loaded from the API (due to error/offline),
+      // try to recover them from the local LibraryService.
+      if (allTracks.isEmpty) {
+        print(
+            '⚠️ API fetch failed or empty, checking local LibraryService for offline tracks...');
+        final savedItem = libraryService.getItem(widget.playlistId);
+        if (savedItem != null &&
+            savedItem.tracks != null &&
+            savedItem.tracks!.isNotEmpty) {
+          allTracks = List.from(savedItem.tracks!);
+          print('📦 Loaded ${allTracks.length} tracks from local storage');
+
+          if (mounted) {
+            setState(() {
+              _tracks = List.from(allTracks);
+              _totalTracks = allTracks.length;
+              _isLoading = false;
+              _isLoadingMore = false;
+            });
+          }
+        } else {
+          // Throw exception so the catch block handles it
+          throw Exception(
+              'No tracks found online and no offline copy available');
         }
       }
 
@@ -130,6 +167,7 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
       name: widget.playlistName,
       type: widget.playlistId.contains(':album:') ? 'Album' : 'Playlist',
       imageUrl: widget.imageUrl,
+      tracks: _tracks,
     );
     final isSaved = await libraryService.toggle(item);
     if (mounted) {

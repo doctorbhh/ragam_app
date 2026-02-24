@@ -9,6 +9,7 @@ class SavedLibraryItem {
   final String? imageUrl;
   final String? owner;
   final DateTime savedAt;
+  final List<Map<String, dynamic>>? tracks;
 
   SavedLibraryItem({
     required this.id,
@@ -17,6 +18,7 @@ class SavedLibraryItem {
     this.imageUrl,
     this.owner,
     DateTime? savedAt,
+    this.tracks,
   }) : savedAt = savedAt ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
@@ -26,6 +28,7 @@ class SavedLibraryItem {
         'imageUrl': imageUrl,
         'owner': owner,
         'savedAt': savedAt.toIso8601String(),
+        'tracks': tracks,
       };
 
   factory SavedLibraryItem.fromJson(Map<String, dynamic> json) {
@@ -38,6 +41,9 @@ class SavedLibraryItem {
       savedAt: json['savedAt'] != null
           ? DateTime.tryParse(json['savedAt']) ?? DateTime.now()
           : DateTime.now(),
+      tracks: json['tracks'] != null
+          ? List<Map<String, dynamic>>.from(json['tracks'])
+          : null,
     );
   }
 }
@@ -91,6 +97,15 @@ class LibraryService {
 
   /// Check if an item is saved
   bool isSaved(String id) => _items.any((i) => i.id == id);
+
+  /// Get a specific saved item
+  SavedLibraryItem? getItem(String id) {
+    try {
+      return _items.firstWhere((i) => i.id == id);
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Save a playlist or album
   Future<void> save(SavedLibraryItem item) async {

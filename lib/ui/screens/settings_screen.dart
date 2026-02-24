@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import '../../providers.dart';
 import '../../services/settings_service.dart';
 import '../../services/audio_cache_service.dart';
+import '../../services/spotify_auth_service.dart';
 import 'splash_screen.dart';
 
 /// Settings screen for app preferences
@@ -20,6 +21,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   PreferredAudioSource _audioSource = PreferredAudioSource.ytmusic;
   String _audioQuality = 'High';
   bool _autoPlay = true;
+  bool _endlessPlayback = true;
   bool _cacheEnabled = true;
   int _cacheSizeLimitMB = 500;
   double _currentCacheSizeMB = 0;
@@ -36,6 +38,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final source = await settingsService.getAudioSource();
     final quality = await settingsService.getAudioQuality();
     final autoPlay = await settingsService.getAutoPlay();
+    final endlessPlayback = await settingsService.getEndlessPlayback();
     final cacheEnabled = await settingsService.getCacheEnabled();
     final cacheSizeLimit = await settingsService.getCacheSizeLimit();
     final currentCacheSize = await audioCacheService.getCacheSizeMB();
@@ -58,6 +61,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         _audioSource = source;
         _audioQuality = quality;
         _autoPlay = autoPlay;
+        _endlessPlayback = endlessPlayback;
         _cacheEnabled = cacheEnabled;
         _cacheSizeLimitMB = cacheSizeLimit;
         _currentCacheSizeMB = currentCacheSize;
@@ -83,7 +87,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authServiceProvider);
-    final isLoggedIn = auth.isAuthenticated;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -109,7 +112,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   left: 16, right: 16, top: 16, bottom: 140),
               children: [
                 _buildSectionTitle('Account'),
-                _buildAccountCard(isLoggedIn),
+                _buildAccountCard(auth),
                 const SizedBox(height: 24),
                 _buildSectionTitle('Audio Source'),
                 _buildAudioSourceCard(),
@@ -118,7 +121,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 _buildQualityCard(),
                 const SizedBox(height: 24),
                 _buildSectionTitle('Playback'),
-                _buildPlaybackCard(),
+                _buildPlaybackCard(auth),
                 const SizedBox(height: 24),
                 _buildSectionTitle('Cache'),
                 _buildCacheCard(),
@@ -133,7 +136,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  Widget _buildAccountCard(bool isLoggedIn) {
+  Widget _buildAccountCard(final dynamic auth) {
+    final bool isLoggedIn = auth.isAuthenticated;
+    final bool isYouTube = auth.credentials?.sapisid != null;
+    final Color brandColor =
+        isYouTube ? const Color(0xFFFF0000) : const Color(0xFF1DB954);
+    final String serviceName = isYouTube ? 'YouTube Music' : 'Spotify';
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -149,8 +158,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 width: 48,
                 height: 48,
                 decoration: BoxDecoration(
-                  color:
-                      isLoggedIn ? const Color(0xFF1DB954) : Colors.grey[700],
+                  color: isLoggedIn ? brandColor : Colors.grey[700],
                   borderRadius: BorderRadius.circular(24),
                 ),
                 child: Icon(
@@ -164,7 +172,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      isLoggedIn ? 'Spotify Connected' : 'Not Logged In',
+                      isLoggedIn ? '$serviceName Connected' : 'Not Logged In',
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 16,
@@ -193,9 +201,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               child: OutlinedButton.icon(
                 onPressed: _logout,
                 icon: const Icon(Icons.logout, color: Colors.red),
-                label: const Text(
-                  'Logout from Spotify',
-                  style: TextStyle(color: Colors.red),
+                label: Text(
+                  'Logout from $serviceName',
+                  style: const TextStyle(color: Colors.red),
                 ),
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: Colors.red),
@@ -355,29 +363,73 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  Widget _buildPlaybackCard() {
+  Widget _buildPlaybackCard(SpotifyAuthService auth) {
+    final isYtMusicLoggedIn = auth.credentials?.sapisid != null;
+
     return Container(
       decoration: BoxDecoration(
         color: Colors.white.withOpacity(0.08),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white.withOpacity(0.1)),
       ),
-      child: SwitchListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        title: const Text(
-          'Auto-play next track',
-          style: TextStyle(color: Colors.white),
-        ),
-        subtitle: Text(
-          'Automatically play related tracks',
-          style: TextStyle(color: Colors.grey[500], fontSize: 12),
-        ),
-        value: _autoPlay,
-        activeColor: const Color(0xFF1DB954),
-        onChanged: (value) async {
-          setState(() => _autoPlay = value);
-          await settingsService.setAutoPlay(value);
-        },
+      child: Column(
+        children: [
+          SwitchListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            title: const Text(
+              'Auto-play next track',
+              style: TextStyle(color: Colors.white),
+            ),
+            subtitle: Text(
+              'Automatically play related tracks',
+              style: TextStyle(color: Colors.grey[500], fontSize: 12),
+            ),
+            value: _autoPlay,
+            activeColor: const Color(0xFF1DB954),
+            onChanged: (value) async {
+              setState(() => _autoPlay = value);
+              await settingsService.setAutoPlay(value);
+            },
+          ),
+          if (isYtMusicLoggedIn) ...[
+            Divider(height: 1, color: Colors.white.withOpacity(0.1)),
+            SwitchListTile(
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              secondary: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  gradient: _endlessPlayback
+                      ? const LinearGradient(
+                          colors: [Color(0xFFFF0000), Color(0xFFCC0000)],
+                        )
+                      : null,
+                  color:
+                      _endlessPlayback ? null : Colors.white.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.all_inclusive,
+                    color: Colors.white, size: 20),
+              ),
+              title: const Text(
+                'Endless Playback',
+                style: TextStyle(color: Colors.white),
+              ),
+              subtitle: Text(
+                'Auto-queue related songs from YT Music when queue ends',
+                style: TextStyle(color: Colors.grey[500], fontSize: 12),
+              ),
+              value: _endlessPlayback,
+              activeColor: const Color(0xFFFF0000),
+              onChanged: (value) async {
+                setState(() => _endlessPlayback = value);
+                await settingsService.setEndlessPlayback(value);
+              },
+            ),
+          ],
+        ],
       ),
     );
   }

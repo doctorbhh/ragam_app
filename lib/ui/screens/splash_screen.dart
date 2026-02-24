@@ -6,7 +6,7 @@ import 'main_shell.dart';
 import 'mobile_login_screen.dart';
 
 /// Splash screen — modern Musicify-inspired design
-/// Deep gradient + glowing green orb + circular logo + clean buttons
+
 class SplashScreen extends ConsumerStatefulWidget {
   const SplashScreen({super.key});
 
@@ -78,13 +78,42 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     try {
       final cookies = await Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => const MobileLoginScreen()),
+        MaterialPageRoute(
+            builder: (_) => const MobileLoginScreen(isSpotify: true)),
       );
 
       if (cookies != null && cookies is Map<String, String?>) {
         setState(() => _showLoginOption = false); // show spinner
         final auth = ref.read(authServiceProvider);
         await auth.authenticateWithCookies(cookies);
+        _navigateToHome();
+      }
+    } catch (e) {
+      print('Login error: $e');
+      if (mounted) {
+        setState(() => _showLoginOption = true);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Login failed: $e'),
+            backgroundColor: Colors.red[700],
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _loginWithYouTubeMusic() async {
+    try {
+      final credentials = await Navigator.push(
+        context,
+        MaterialPageRoute(
+            builder: (_) => const MobileLoginScreen(isSpotify: false)),
+      );
+
+      if (credentials != null && credentials is Map<String, dynamic>) {
+        setState(() => _showLoginOption = false); // show spinner
+        final auth = ref.read(authServiceProvider);
+        await auth.authenticateWithCookies(credentials.cast<String, String?>());
         _navigateToHome();
       }
     } catch (e) {
@@ -267,77 +296,60 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   Widget _buildActions() {
     return Column(
       children: [
-        // ── Login with Spotify (outlined style, like social buttons) ──
+        // ── Login with Spotify ──
         _buildOutlinedButton(
           label: 'Login with Spotify',
-          icon: Icons.music_note_outlined,
+          icon: Icons.library_music_rounded,
+          iconColor: const Color(0xFF1DB954),
           onTap: _loginWithSpotify,
         ),
 
         const SizedBox(height: 12),
 
-        // ── Continue as Guest (outlined) ──
+        // ── Login with YouTube Music ──
+        SizedBox(
+          width: double.infinity,
+          height: 52,
+          child: ElevatedButton(
+            onPressed: _loginWithYouTubeMusic,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFFF0000),
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9999),
+              ),
+              shadowColor: const Color(0xFFFF0000).withOpacity(0.3),
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.play_circle_fill,
+                    size: 22, color: Colors.white),
+                const SizedBox(width: 10),
+                const Text(
+                  'Login with YouTube Music',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // ── Continue as Guest ──
         _buildOutlinedButton(
           label: 'Continue as Guest',
           icon: Icons.headphones_outlined,
           onTap: _continueAsGuest,
         ),
 
-        const SizedBox(height: 16),
-
-        // ── Primary "Log in" ──  (not needed since we have Login with Spotify)
-        // Instead, use primary green for Spotify
-        // But let's keep the design with a prominent green button
-        SizedBox(
-          width: double.infinity,
-          height: 52,
-          child: ElevatedButton(
-            onPressed: _loginWithSpotify,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: _primary,
-              foregroundColor: const Color(0xFF112117),
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(9999),
-              ),
-              shadowColor: _primary.withOpacity(0.3),
-            ),
-            child: const Text(
-              'Log in',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 16,
-              ),
-            ),
-          ),
-        ),
-
         const SizedBox(height: 20),
-
-        // ── Sign up link ──
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(
-              "Don't have Spotify? ",
-              style: TextStyle(
-                color: Colors.grey[500],
-                fontSize: 13,
-              ),
-            ),
-            GestureDetector(
-              onTap: _continueAsGuest,
-              child: const Text(
-                'Use as Guest',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                ),
-              ),
-            ),
-          ],
-        ),
       ],
     );
   }
@@ -346,6 +358,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     required String label,
     required IconData icon,
     required VoidCallback onTap,
+    Color? iconColor,
   }) {
     return SizedBox(
       width: double.infinity,
@@ -358,17 +371,13 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
             borderRadius: BorderRadius.circular(9999),
           ),
           foregroundColor: Colors.white,
+          padding: const EdgeInsets.symmetric(horizontal: 24),
         ),
-        child: Stack(
-          alignment: Alignment.center,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 4),
-                child: Icon(icon, size: 20, color: Colors.white),
-              ),
-            ),
+            Icon(icon, size: 20, color: iconColor ?? Colors.white),
+            const SizedBox(width: 10),
             Text(
               label,
               style: const TextStyle(

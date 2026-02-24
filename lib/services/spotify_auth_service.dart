@@ -11,7 +11,7 @@ import 'settings_service.dart';
 /// Uses TOTP-based authentication with sp_dc cookie
 class SpotifyAuthService {
   static const String _nuanceUrl =
-      'https://codeberg.org/sonic-liberation/blubber-junkyard-elitism/raw/branch/main/nuances.json';
+      'https://gist.githubusercontent.com/saraansx/a622d4c1a12c36afdcf701201e9482a3/raw/9afe2c9c7d1a5eb3f7a05d0002a94f45b73682d0/nuance.json';
 
   static const String _serverTimeUrl =
       'https://open.spotify.com/api/server-time';
@@ -169,9 +169,31 @@ class SpotifyAuthService {
   Future<void> authenticateWithCookies(Map<String, String?> cookies) async {
     final spDc = cookies['sp_dc'];
     final spT = cookies['sp_t'];
+    final sapisid = cookies['sapisid'];
+    final cookieString = cookies['cookie_string'];
+
+    if (sapisid != null) {
+      print(
+          "[SpotifyAuth] Authenticating with YouTube Music SAPISID: ${sapisid.substring(0, min(10, sapisid.length))}...");
+
+      _credentials = SpotifyCredentials(
+        accessToken: 'yt_mock_token',
+        expirationTimestamp:
+            DateTime.now().millisecondsSinceEpoch + 31536000000, // 1 year
+        spDcCookie: 'yt_mock_sp_dc',
+        sapisid: sapisid,
+        cookieString: cookieString,
+      );
+
+      await _saveCredentials();
+      await settingsService.setGuestMode(false); // Clear guest mode
+      _authStateController.add('login');
+      print('[SpotifyAuth] ✅ Login Successful (YouTube Music)');
+      return;
+    }
 
     if (spDc == null) {
-      throw Exception('sp_dc cookie is required');
+      throw Exception('sp_dc or sapisid cookie is required');
     }
 
     print(
@@ -234,7 +256,14 @@ class SpotifyAuthService {
 
   /// Refresh credentials using stored sp_dc cookie
   Future<void> refresh() async {
-    if (_credentials?.spDcCookie == null) {
+    if (_credentials?.sapisid != null) {
+      print('[SpotifyAuth] YouTube Music session is valid (mock refresh).');
+      _authStateController.add('refreshed');
+      return;
+    }
+
+    if (_credentials?.spDcCookie == null ||
+        _credentials?.spDcCookie == 'yt_mock_sp_dc') {
       print('[SpotifyAuth] No cookie found. Cannot refresh.');
       return;
     }

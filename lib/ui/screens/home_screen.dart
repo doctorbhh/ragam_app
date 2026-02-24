@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import '../theme/glass_theme.dart';
 import '../../providers.dart';
 import '../../models/home_section.dart';
+import '../../models/track.dart';
 import '../widgets/animated_error_widget.dart';
 import 'settings_screen.dart';
 import 'playlist_detail_screen.dart';
@@ -32,13 +34,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     });
 
     try {
-      final spotifyService = ref.read(spotifyGqlProvider);
-      final sectionsData = await spotifyService.getHome();
+      final authService = ref.read(authServiceProvider);
+      final creds = authService.credentials;
+
+      List<dynamic> sectionsData;
+
+      if (creds?.sapisid != null && creds?.cookieString != null) {
+        // Fetch from YT Music API
+        final ytMusicService = ref.read(ytMusicServiceProvider);
+        sectionsData =
+            await ytMusicService.getHome(creds!.sapisid!, creds.cookieString!);
+      } else {
+        // Fetch from Spotify GraphQL
+        final spotifyService = ref.read(spotifyGqlProvider);
+        sectionsData = await spotifyService.getHome();
+      }
 
       if (mounted) {
         setState(() {
-          _homeSections =
-              sectionsData.map((data) => HomeSection.fromJson(data)).toList();
+          _homeSections = sectionsData
+              .map((data) => HomeSection.fromJson(data as Map<String, dynamic>))
+              .toList();
           _isLoadingHome = false;
         });
       }
@@ -231,10 +247,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ],
                 ),
                 child: item.imageUrl != null
-                    ? Image.network(
-                        item.imageUrl!,
+                    ? CachedNetworkImage(
+                        imageUrl: item.imageUrl!,
+                        httpHeaders: const {
+                          'User-Agent':
+                              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                        },
                         fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => _buildPlaceholder(item),
+                        placeholder: (_, __) => Container(
+                          color: Colors.grey[800],
+                          child: const Center(
+                            child: SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white30,
+                              ),
+                            ),
+                          ),
+                        ),
+                        errorWidget: (_, __, ___) => _buildPlaceholder(item),
                       )
                     : _buildPlaceholder(item),
               ),
@@ -252,7 +285,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               overflow: TextOverflow.ellipsis,
             ),
             // Subtitle
-            if (item.owner != null)
+            if (item.description != null && item.description!.isNotEmpty)
+              Text(
+                item.description!,
+                style: const TextStyle(
+                  color: GlassTheme.textSecondary,
+                  fontSize: 12,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              )
+            else if (item.owner != null)
               Text(
                 item.owner!.displayName,
                 style: const TextStyle(
@@ -289,23 +332,36 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return Icons.album;
       case 'artist':
         return Icons.person;
+      case 'track':
+        return Icons.music_note;
       default:
         return Icons.music_note;
     }
   }
 
   void _onItemTap(HomeSectionItem item) {
-    // Navigate to playlist/album detail screen
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PlaylistDetailScreen(
-          playlistId: item.uri,
-          playlistName: item.name,
-          imageUrl: item.imageUrl,
+    if (item.objectType == 'Track') {
+      final audioPlayer = ref.read(audioPlayerProvider);
+      final track = Track(
+        id: item.id,
+        name: item.name,
+        artistName: item.description ?? '',
+        albumArtUrl: item.imageUrl,
+      );
+      audioPlayer.playYouTubeVideo(item.uri, item.name, track: track);
+    } else {
+      // For playlists, albums — navigate to detail screen
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PlaylistDetailScreen(
+            playlistId: item.uri,
+            playlistName: item.name,
+            imageUrl: item.imageUrl,
+          ),
         ),
-      ),
-    );
+      );
+    }
   }
 }
 

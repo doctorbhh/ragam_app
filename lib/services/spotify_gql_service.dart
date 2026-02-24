@@ -88,6 +88,12 @@ class SpotifyGqlService {
     final token = _accessToken;
     if (token == null) throw Exception('Not authenticated');
 
+    // If using YouTube Music mock token, return empty valid structure instead of 401
+    if (token == 'yt_mock_token') {
+      print('⚠️ Bypassing Spotify GraphQL for YT Music session');
+      return _getMockResponse(operationName);
+    }
+
     final hash = _hashes[operationName];
     if (hash == null) throw Exception('Unknown operation: $operationName');
 
@@ -117,6 +123,67 @@ class SpotifyGqlService {
     }
 
     return jsonDecode(response.body);
+  }
+
+  /// Generate mock responses for YT Music session
+  Map<String, dynamic> _getMockResponse(String operationName) {
+    switch (operationName) {
+      case 'home':
+        return {
+          'data': {
+            'home': {
+              'sectionContainer': {
+                'sections': {'items': []}
+              }
+            }
+          }
+        };
+      case 'profileAttributes':
+        return {
+          'data': {
+            'me': {
+              'profile': {
+                'name': 'YouTube Music User',
+                'uri': 'spotify:user:ytmusic',
+                'avatar': null,
+              }
+            }
+          }
+        };
+      case 'fetchLibraryTracks':
+        return {
+          'data': {
+            'me': {
+              'library': {
+                'tracks': {'items': [], 'totalCount': 0}
+              }
+            }
+          }
+        };
+      case 'libraryV3':
+        return {
+          'data': {
+            'me': {
+              'libraryV3': {
+                'items': [],
+                'totalCount': 0,
+                'pagingInfo': {'limit': 20, 'offset': 0}
+              }
+            }
+          }
+        };
+      case 'fetchPlaylist':
+      case 'getAlbum':
+      case 'getTrack':
+      case 'searchDesktop':
+      case 'searchTracks':
+      case 'searchAlbums':
+      case 'searchArtists':
+      case 'searchPlaylists':
+      default:
+        // Default empty structure for most list responses
+        return {'data': {}};
+    }
   }
 
   // ==================== CONVERTERS ====================
