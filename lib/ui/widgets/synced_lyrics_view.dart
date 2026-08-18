@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'dart:async';
+import 'offline_aware_image.dart';
 
 /// Parsed LRC line with timestamp
 class LrcLine {
@@ -160,17 +161,17 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
       child: Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(12),
-          image: widget.albumArtUrl != null
-              ? DecorationImage(
-                  image: NetworkImage(widget.albumArtUrl!),
-                  fit: BoxFit.cover,
-                  colorFilter: ColorFilter.mode(
-                    Colors.black.withOpacity(0.75),
-                    BlendMode.darken,
-                  ),
-                )
+          image: safeDecorationImage(
+            widget.albumArtUrl,
+            fit: BoxFit.cover,
+            colorFilter: ColorFilter.mode(
+              Colors.black.withOpacity(0.75),
+              BlendMode.darken,
+            ),
+          ),
+          color: widget.albumArtUrl == null || !isDeviceOnline()
+              ? Colors.grey[900]
               : null,
-          color: widget.albumArtUrl == null ? Colors.grey[900] : null,
         ),
         child: _buildLyricsContent(),
       ),

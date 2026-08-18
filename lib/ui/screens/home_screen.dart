@@ -1,7 +1,8 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../theme/glass_theme.dart';
+import '../widgets/offline_aware_image.dart';
 import '../../providers.dart';
 import '../../models/home_section.dart';
 import '../../models/track.dart';
@@ -58,12 +59,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           _isLoadingHome = false;
         });
       }
+    } on SocketException catch (_) {
+      // No internet — show friendly offline message
+      if (mounted) {
+        setState(() {
+          _isLoadingHome = false;
+          _errorMessage = 'You are offline. Connect to the internet to browse.';
+        });
+      }
     } catch (e) {
       print('❌ Home load error: $e');
       if (mounted) {
         setState(() {
           _isLoadingHome = false;
-          _errorMessage = e.toString();
+          // Check if the error is a network/socket error
+          final msg = e.toString();
+          if (msg.contains('SocketException') ||
+              msg.contains('Failed host lookup')) {
+            _errorMessage =
+                'You are offline. Connect to the internet to browse.';
+          } else {
+            _errorMessage = msg;
+          }
         });
       }
     }
@@ -247,27 +264,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ],
                 ),
                 child: item.imageUrl != null
-                    ? CachedNetworkImage(
-                        imageUrl: item.imageUrl!,
-                        httpHeaders: const {
-                          'User-Agent':
-                              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        },
+                    ? safeNetworkImage(
+                        item.imageUrl,
+                        width: 150,
+                        height: 150,
                         fit: BoxFit.cover,
-                        placeholder: (_, __) => Container(
-                          color: Colors.grey[800],
-                          child: const Center(
-                            child: SizedBox(
-                              width: 24,
-                              height: 24,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white30,
-                              ),
-                            ),
-                          ),
-                        ),
-                        errorWidget: (_, __, ___) => _buildPlaceholder(item),
+                        placeholder: _buildPlaceholder(item),
                       )
                     : _buildPlaceholder(item),
               ),

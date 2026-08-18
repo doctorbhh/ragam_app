@@ -8,6 +8,7 @@ import '../../providers.dart';
 import '../../services/lyrics_service.dart';
 import '../theme/glass_theme.dart';
 import '../widgets/lyrics_menu.dart';
+import '../widgets/offline_aware_image.dart';
 
 /// Optimized fullscreen lyrics screen - BloomeeTunes style
 class FullscreenLyricsScreen extends ConsumerStatefulWidget {
@@ -317,12 +318,10 @@ class _FullscreenLyricsScreenState extends ConsumerState<FullscreenLyricsScreen>
       child: Container(
         key: ValueKey(track?.albumArtUrl),
         decoration: BoxDecoration(
-          image: track?.albumArtUrl != null
-              ? DecorationImage(
-                  image: NetworkImage(track!.albumArtUrl!),
-                  fit: BoxFit.cover,
-                )
-              : null,
+          image: safeDecorationImage(
+            track?.albumArtUrl,
+            fit: BoxFit.cover,
+          ),
         ),
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 50, sigmaY: 50),

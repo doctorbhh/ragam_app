@@ -143,6 +143,11 @@ class StreamingServer {
     }
   }
 
+  /// Remove sources not in the keepIds set to prevent memory growth.
+  void cleanupExcept(Set<String> keepIds) {
+    _sources.removeWhere((id, _) => !keepIds.contains(id));
+  }
+
   void stop() {
     _sources.clear();
     _server?.close();

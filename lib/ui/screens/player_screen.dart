@@ -4,14 +4,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'dart:ui';
 import '../theme/glass_theme.dart';
 import '../widgets/synced_lyrics_view.dart';
+import '../widgets/offline_aware_image.dart';
 import '../../providers.dart';
-import '../../services/jiosaavn_service.dart';
 import '../../services/download_service.dart';
-import '../../services/ytmusic_service.dart';
-import '../../services/youtube_service.dart';
-import '../../services/source_preference_service.dart';
 import '../../services/lyrics_service.dart';
+import '../../services/streaming_server.dart';
 import 'fullscreen_lyrics_screen.dart';
+import 'queue_modal.dart';
 
 /// Spotify-style full-featured player screen
 class PlayerScreen extends ConsumerStatefulWidget {
@@ -23,18 +22,8 @@ class PlayerScreen extends ConsumerStatefulWidget {
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
     with SingleTickerProviderStateMixin {
-  late TabController _tabController;
-
   // Player state
   double _volume = 1.0;
-
-  // Related tab state
-  bool _relatedLoaded = false;
-  bool _relatedLoading = false;
-  List<JioSaavnTrack> _jiosaavnResults = [];
-  List<Map<String, dynamic>> _ytMusicResults = [];
-  List<Map<String, dynamic>> _youtubeResults = [];
-  PreferredTrack? _currentPreferredTrack;
 
   String? _lastTrackId;
 
@@ -43,8 +32,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   LyricsResult? _lyrics;
   bool _isLoadingLyrics = false;
   String? _lastLyricsTrack;
-  final TextEditingController _lyricsSearchController = TextEditingController();
-  List<LyricsResult> _lyricsSearchResults = [];
   bool _showLyricsOverlay = false; // Toggle for lyrics on album art
   late PageController _pageController; // For swipe between art/lyrics
   int _currentPage = 0;
@@ -52,14 +39,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
     _pageController = PageController(initialPage: 0);
   }
 
   @override
   void dispose() {
-    _tabController.dispose();
-    _lyricsSearchController.dispose();
     _pageController.dispose();
     super.dispose();
   }
@@ -69,21 +53,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final audioPlayer = ref.watch(audioPlayerProvider);
     final screenSize = MediaQuery.of(context).size;
 
-    // Detect track change and reset all cached state
     final currentId = audioPlayer.currentTrack?.id;
     if (currentId != null && currentId != _lastTrackId) {
       _lastTrackId = currentId;
-      // Reset related tab
-      _relatedLoaded = false;
-      _relatedLoading = false;
-      _jiosaavnResults = [];
-      _ytMusicResults = [];
-      _youtubeResults = [];
-      _currentPreferredTrack = null;
       // Reset lyrics (will be reloaded by _buildAlbumArt and _buildLyricsTab)
       _lastLyricsTrack = null;
       _lyrics = null;
-      _lyricsSearchResults = [];
       _isLoadingLyrics = false;
     }
 
@@ -140,8 +115,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
                       const SizedBox(height: 24),
 
-                      // Tab Bar for Queue/Lyrics/Alternatives
-                      _buildTabSection(audioPlayer),
+                      // Bottom Tools Row (Queue, Lyrics, etc.)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            IconButton(
+                              icon:
+                                  Icon(Icons.queue_music, color: Colors.white),
+                              onPressed: () => _showQueueModal(context),
+                              tooltip: 'Queue',
+                            ),
+                            // Space for other future bottom icons (like lyrics summary etc)
+                            const SizedBox(width: 48),
+                          ],
+                        ),
+                      ),
+
+                      const SizedBox(height: 48), // Padding at very bottom
                     ],
                   ),
                 ),
@@ -264,6 +256,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Widget _buildAlbumArtImage(double artSize, String? artUrl, bool isLoading) {
     final highResUrl = artUrl != null ? _getHighResThumbnail(artUrl) : null;
+    final audioPlayer = ref.read(audioPlayerProvider);
+    final trackId = audioPlayer.currentTrack?.id;
 
     return Stack(
       alignment: Alignment.center,
@@ -283,16 +277,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(8),
-            child: highResUrl != null
-                ? Image.network(
-                    highResUrl,
-                    fit: BoxFit.cover,
-                    width: artSize,
-                    height: artSize,
-                    cacheWidth: 544,
-                    errorBuilder: (_, __, ___) => _buildDefaultArt(),
-                  )
-                : _buildDefaultArt(),
+            child: OfflineAwareImage(
+              imageUrl: highResUrl,
+              trackId: trackId,
+              width: artSize,
+              height: artSize,
+              fit: BoxFit.cover,
+              errorWidget: _buildDefaultArt(),
+            ),
           ),
         ),
         // Swipe hint
@@ -516,15 +508,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Future<void> _downloadCurrentTrack(track, String videoId) async {
-    final audioPlayer = ref.read(audioPlayerProvider);
     final downloadService = DownloadService();
+    final server = StreamingServer.instance;
 
-    // Get cached stream URL
-    final cacheService = audioPlayer.cacheService;
-    final cached = cacheService.get(videoId);
+    // Get stream URL from the currently active server source
+    final info = server.getSource(videoId);
 
-    if (cached != null) {
-      await downloadService.downloadTrack(track, cached.highQualityUrl);
+    if (info != null) {
+      await downloadService.downloadTrack(track, info.url.toString());
       if (mounted) {
         setState(() {}); // Refresh UI
       }
@@ -737,821 +728,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  Widget _buildTabSection(audioPlayer) {
-    return Column(
-      children: [
-        TabBar(
-          controller: _tabController,
-          indicatorColor: GlassTheme.primaryColor,
-          labelColor: Colors.white,
-          unselectedLabelColor: Colors.grey[500],
-          tabs: const [
-            Tab(text: 'Up Next'),
-            Tab(text: 'Related'),
-          ],
-        ),
-        SizedBox(
-          height: 300,
-          child: TabBarView(
-            controller: _tabController,
-            children: [
-              _buildQueueTab(audioPlayer),
-              _buildRelatedTab(audioPlayer),
-            ],
-          ),
-        ),
-      ],
+  void _showQueueModal(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent, // Let the Glass handle background
+      builder: (context) => const QueueModal(),
     );
-  }
-
-  Widget _buildQueueTab(audioPlayer) {
-    final queue = audioPlayer.queue;
-    final currentIndex = audioPlayer.currentIndex;
-
-    if (queue.isEmpty) {
-      return ListView(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        children: [
-          _buildQueueItem(
-            title: audioPlayer.currentVideoTitle ??
-                audioPlayer.currentTrack?.name ??
-                'Now Playing',
-            artist: audioPlayer.currentTrack?.artistName ?? 'Unknown',
-            isPlaying: true,
-            onTap: null,
-            onDismissed: null,
-            trackIndex: -1,
-            audioPlayer: audioPlayer,
-          ),
-          const Divider(color: Colors.grey, height: 32),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(
-              'Queue is empty',
-              style: TextStyle(color: Colors.grey[500]),
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ],
-      );
-    }
-
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemCount: queue.length + 1, // +1 for header
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  '${queue.length} tracks in queue',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
-                ),
-                GestureDetector(
-                  onTap: () {
-                    audioPlayer.clearQueue();
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Queue cleared')),
-                      );
-                      setState(() {});
-                    }
-                  },
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.delete_sweep,
-                          color: Colors.grey[500], size: 16),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Clear',
-                        style: TextStyle(color: Colors.grey[500], fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          );
-        }
-
-        final trackIndex = index - 1;
-        final track = queue[trackIndex];
-        final isCurrent = trackIndex == currentIndex;
-        final trackTitle = track.name.isNotEmpty ? track.name : 'Unavailable';
-        final trackArtist =
-            track.artistName.isNotEmpty ? track.artistName : 'Unknown Artist';
-
-        return _buildQueueItem(
-          title: trackTitle,
-          artist: trackArtist,
-          isPlaying: isCurrent,
-          trackIndex: trackIndex,
-          trackId: track.id,
-          audioPlayer: audioPlayer,
-          onTap: () async {
-            if (track.name.isEmpty) return; // Skip unavailable tracks
-            await audioPlayer.playFromQueue(trackIndex);
-          },
-          onDismissed: isCurrent
-              ? null
-              : (direction) async {
-                  audioPlayer.removeFromQueue(trackIndex);
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Removed "$trackTitle" from queue'),
-                        duration: const Duration(seconds: 2),
-                      ),
-                    );
-                  }
-                },
-        );
-      },
-    );
-  }
-
-  Widget _buildQueueItem({
-    required String title,
-    required String artist,
-    required int trackIndex,
-    required audioPlayer,
-    String? trackId,
-    bool isPlaying = false,
-    VoidCallback? onTap,
-    Function(DismissDirection)? onDismissed,
-  }) {
-    final tile = ListTile(
-      onTap: onTap,
-      leading: Container(
-        width: 48,
-        height: 48,
-        decoration: BoxDecoration(
-          color: Colors.grey[800],
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Icon(
-          isPlaying ? Icons.equalizer : Icons.music_note,
-          color: isPlaying ? GlassTheme.primaryColor : Colors.white54,
-        ),
-      ),
-      title: Text(
-        title,
-        style: TextStyle(
-          color: title == 'Unavailable'
-              ? Colors.grey
-              : isPlaying
-                  ? GlassTheme.primaryColor
-                  : Colors.white,
-          fontWeight: isPlaying ? FontWeight.bold : FontWeight.normal,
-          fontStyle:
-              title == 'Unavailable' ? FontStyle.italic : FontStyle.normal,
-        ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: Text(
-        artist,
-        style: TextStyle(color: Colors.grey[500]),
-      ),
-      trailing: isPlaying
-          ? Icon(Icons.play_arrow, color: GlassTheme.primaryColor)
-          : const Icon(Icons.drag_handle, color: Colors.grey),
-    );
-
-    // Wrap with Dismissible for swipe gestures (unless currently playing)
-    if (onDismissed != null && !isPlaying && trackIndex >= 0) {
-      return Dismissible(
-        key: ValueKey('queue_${trackId ?? trackIndex}_$trackIndex'),
-        direction: DismissDirection.endToStart,
-        confirmDismiss: (direction) async {
-          onDismissed(direction);
-          return false; // We already removed it; returning false avoids the "still in tree" error
-        },
-        background: Container(
-          color: Colors.red,
-          alignment: Alignment.centerRight,
-          padding: const EdgeInsets.only(right: 20),
-          child: const Icon(Icons.delete, color: Colors.white),
-        ),
-        child: tile,
-      );
-    }
-
-    return tile;
-  }
-
-  Widget _buildLyricsTab() {
-    final audioPlayer = ref.read(audioPlayerProvider);
-    final track = audioPlayer.currentTrack;
-
-    // Auto-load lyrics when track changes
-    if (track != null && _lastLyricsTrack != track.id) {
-      _lastLyricsTrack = track.id;
-      _loadLyrics(track.name, track.artistName);
-    }
-
-    return Column(
-      children: [
-        // Search bar for manual lyrics search
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _lyricsSearchController,
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                  decoration: InputDecoration(
-                    hintText: 'Search lyrics...',
-                    hintStyle: TextStyle(color: Colors.grey[500], fontSize: 14),
-                    prefixIcon:
-                        Icon(Icons.search, color: Colors.grey[500], size: 20),
-                    filled: true,
-                    fillColor: Colors.grey[900],
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide.none,
-                    ),
-                    contentPadding:
-                        const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                    isDense: true,
-                  ),
-                  onSubmitted: (query) => _searchLyrics(query),
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                icon: const Icon(Icons.search, color: Colors.white),
-                onPressed: () => _searchLyrics(_lyricsSearchController.text),
-              ),
-            ],
-          ),
-        ),
-
-        // Lyrics content
-        Expanded(
-          child: _isLoadingLyrics
-              ? const Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      CircularProgressIndicator(),
-                      SizedBox(height: 16),
-                      Text('Loading lyrics...',
-                          style: TextStyle(color: Colors.grey)),
-                    ],
-                  ),
-                )
-              : _lyricsSearchResults.isNotEmpty
-                  ? _buildLyricsSearchResults()
-                  : _lyrics?.hasLyrics == true
-                      ? _buildLyricsDisplay()
-                      : _buildNoLyrics(),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildLyricsDisplay() {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Source: ${_lyrics?.source ?? "unknown"}',
-                style: TextStyle(color: Colors.grey[500], fontSize: 12),
-              ),
-              Row(
-                children: [
-                  if (_lyrics?.isSynced == true)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: GlassTheme.primaryColor,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: const Text(
-                        'SYNCED',
-                        style: TextStyle(color: Colors.white, fontSize: 10),
-                      ),
-                    ),
-                  const SizedBox(width: 8),
-                  IconButton(
-                    icon: const Icon(Icons.refresh, size: 18),
-                    color: Colors.grey,
-                    onPressed: _clearAndReloadLyrics,
-                    tooltip: 'Find different lyrics',
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Text(
-            _lyrics?.lyrics ?? '',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 16,
-              height: 1.8,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLyricsSearchResults() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      itemCount: _lyricsSearchResults.length + 1,
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  '${_lyricsSearchResults.length} results found',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
-                ),
-                TextButton(
-                  onPressed: () => setState(() => _lyricsSearchResults = []),
-                  child: const Text('Clear'),
-                ),
-              ],
-            ),
-          );
-        }
-
-        final result = _lyricsSearchResults[index - 1];
-        return ListTile(
-          title: Text(
-            result.trackName ?? 'Unknown',
-            style: const TextStyle(color: Colors.white),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          subtitle: Text(
-            result.artistName ?? '',
-            style: TextStyle(color: Colors.grey[500]),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (result.isSynced)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  margin: const EdgeInsets.only(right: 8),
-                  decoration: BoxDecoration(
-                    color: GlassTheme.primaryColor,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Text('SYNCED',
-                      style: TextStyle(fontSize: 9, color: Colors.white)),
-                ),
-              const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.grey),
-            ],
-          ),
-          onTap: () => _selectLyrics(result),
-        );
-      },
-    );
-  }
-
-  Widget _buildNoLyrics() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.lyrics_outlined, size: 48, color: Colors.grey[600]),
-          const SizedBox(height: 16),
-          Text(
-            _lyrics?.error ?? 'Lyrics not available',
-            style: TextStyle(color: Colors.grey[500], fontSize: 16),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Try searching manually above',
-            style: TextStyle(color: Colors.grey[600], fontSize: 14),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _loadLyrics(String trackName, String artistName) async {
-    setState(() => _isLoadingLyrics = true);
-
-    final result = await _lyricsService.getLyrics(
-      trackName: trackName,
-      artistName: artistName,
-    );
-
-    if (mounted) {
-      setState(() {
-        _lyrics = result;
-        _isLoadingLyrics = false;
-      });
-    }
-  }
-
-  Future<void> _searchLyrics(String query) async {
-    if (query.isEmpty) return;
-
-    // Dismiss keyboard
-    FocusScope.of(context).unfocus();
-
-    setState(() => _isLoadingLyrics = true);
-
-    final results = await _lyricsService.searchLyrics(query);
-
-    if (mounted) {
-      setState(() {
-        _lyricsSearchResults = results;
-        _isLoadingLyrics = false;
-      });
-    }
-  }
-
-  void _selectLyrics(LyricsResult result) {
-    final audioPlayer = ref.read(audioPlayerProvider);
-    final track = audioPlayer.currentTrack;
-
-    if (track != null) {
-      _lyricsService.saveLyrics(track.name, track.artistName, result.lyrics);
-    }
-
-    setState(() {
-      _lyrics = result;
-      _lyricsSearchResults = [];
-    });
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Lyrics saved!')),
-    );
-  }
-
-  void _clearAndReloadLyrics() {
-    final audioPlayer = ref.read(audioPlayerProvider);
-    final track = audioPlayer.currentTrack;
-
-    if (track != null) {
-      _lyricsService.clearSavedLyrics(track.name, track.artistName);
-      _lastLyricsTrack = null; // Force reload
-      setState(() {
-        _lyrics = null;
-        _lyricsSearchResults = [];
-      });
-    }
-  }
-
-  Widget _buildRelatedTab(audioPlayer) {
-    // Show "Load Related" button if not loaded yet (lazy loading for data saving)
-    if (!_relatedLoaded && !_relatedLoading) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.search, size: 48, color: Colors.grey[600]),
-            const SizedBox(height: 16),
-            Text(
-              'Find alternative sources',
-              style: TextStyle(color: Colors.grey[500], fontSize: 16),
-            ),
-            const SizedBox(height: 16),
-            ElevatedButton.icon(
-              onPressed: () => _loadRelatedSources(audioPlayer),
-              icon: const Icon(Icons.refresh),
-              label: const Text('Load Sources'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: GlassTheme.primaryColor,
-                foregroundColor: Colors.white,
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    // Loading state
-    if (_relatedLoading) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 16),
-            Text('Searching sources...', style: TextStyle(color: Colors.grey)),
-          ],
-        ),
-      );
-    }
-
-    // Show results grouped by source
-    final hasResults = _ytMusicResults.isNotEmpty ||
-        _youtubeResults.isNotEmpty ||
-        _jiosaavnResults.isNotEmpty;
-
-    if (!hasResults) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.album_outlined, size: 48, color: Colors.grey[600]),
-            const SizedBox(height: 16),
-            Text('No alternatives found',
-                style: TextStyle(color: Colors.grey[500])),
-            const SizedBox(height: 16),
-            TextButton(
-              onPressed: () => _loadRelatedSources(audioPlayer),
-              child: const Text('Try again'),
-            ),
-          ],
-        ),
-      );
-    }
-
-    return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      children: [
-        // YT Music section
-        if (_ytMusicResults.isNotEmpty) ...[
-          _buildSourceHeader(
-              'YouTube Music', Icons.music_note, _ytMusicResults.length),
-          ..._ytMusicResults.take(5).map((r) => _buildRelatedItem(
-                title: r['title'] ?? '',
-                artist: r['artist'] ?? '',
-                imageUrl: r['thumbnail'],
-                source: 'ytmusic',
-                resultId: r['videoId'] ?? '',
-                onPlay: () async {
-                  final videoId = r['videoId'];
-                  if (videoId != null) {
-                    await audioPlayer.playYouTubeVideo(
-                        videoId, r['title'] ?? 'Unknown');
-                  }
-                },
-                audioPlayer: audioPlayer,
-              )),
-        ],
-
-        // YouTube section
-        if (_youtubeResults.isNotEmpty) ...[
-          _buildSourceHeader(
-              'YouTube', Icons.play_circle_outline, _youtubeResults.length),
-          ..._youtubeResults.take(5).map((r) => _buildRelatedItem(
-                title: r['title'] ?? '',
-                artist: r['artist'] ?? '',
-                imageUrl: r['thumbnail'],
-                source: 'youtube',
-                resultId: r['videoId'] ?? '',
-                onPlay: () async {
-                  final videoId = r['videoId'];
-                  if (videoId != null) {
-                    await audioPlayer.playYouTubeVideo(
-                        videoId, r['title'] ?? 'Unknown');
-                  }
-                },
-                audioPlayer: audioPlayer,
-              )),
-        ],
-
-        // JioSaavn section
-        if (_jiosaavnResults.isNotEmpty) ...[
-          _buildSourceHeader(
-              'JioSaavn', Icons.library_music, _jiosaavnResults.length),
-          ..._jiosaavnResults.take(5).map((track) => _buildRelatedItem(
-                title: track.name,
-                artist: track.artistName,
-                imageUrl: track.imageUrl,
-                source: 'jiosaavn',
-                resultId: track.id,
-                url: track.url,
-                onPlay: () async {
-                  await audioPlayer.playJioSaavnTrack(track);
-                },
-                audioPlayer: audioPlayer,
-              )),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildSourceHeader(String name, IconData icon, int count) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-      child: Row(
-        children: [
-          Icon(icon, color: GlassTheme.primaryColor, size: 20),
-          const SizedBox(width: 8),
-          Text(
-            name,
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-              fontSize: 14,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            '($count)',
-            style: TextStyle(color: Colors.grey[500], fontSize: 12),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildRelatedItem({
-    required String title,
-    required String artist,
-    String? imageUrl,
-    required String source,
-    required String resultId,
-    String? url,
-    required VoidCallback onPlay,
-    required dynamic audioPlayer,
-  }) {
-    final spotifyTrackId = audioPlayer.currentTrack?.id ?? '';
-    final isPreferred = _currentPreferredTrack != null &&
-        _currentPreferredTrack!.source == source &&
-        _currentPreferredTrack!.id == resultId;
-
-    return ListTile(
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: imageUrl != null && imageUrl.isNotEmpty
-            ? Image.network(
-                imageUrl,
-                width: 48,
-                height: 48,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => _buildPlaceholderArt(),
-              )
-            : _buildPlaceholderArt(),
-      ),
-      title: Text(
-        title,
-        style: TextStyle(
-          color: isPreferred ? Colors.amber : Colors.white,
-          fontWeight: isPreferred ? FontWeight.bold : FontWeight.normal,
-        ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: Text(
-        artist,
-        style: TextStyle(color: Colors.grey[500], fontSize: 12),
-        maxLines: 1,
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Preference button
-          IconButton(
-            icon: Icon(
-              isPreferred ? Icons.star : Icons.star_border,
-              color: isPreferred ? Colors.amber : Colors.grey[600],
-              size: 20,
-            ),
-            onPressed: () => _togglePreference(
-              spotifyTrackId: spotifyTrackId,
-              source: source,
-              resultId: resultId,
-              title: title,
-              url: url,
-            ),
-            tooltip: isPreferred ? 'Remove as default' : 'Set as default',
-          ),
-          // Play button
-          IconButton(
-            icon: const Icon(Icons.play_circle_outline),
-            color: GlassTheme.primaryColor,
-            onPressed: onPlay,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPlaceholderArt() {
-    return Container(
-      width: 48,
-      height: 48,
-      color: Colors.grey[800],
-      child: const Icon(Icons.music_note, color: Colors.white54),
-    );
-  }
-
-  Future<void> _loadRelatedSources(dynamic audioPlayer) async {
-    final track = audioPlayer.currentTrack;
-    if (track == null) return;
-
-    setState(() {
-      _relatedLoading = true;
-      _relatedLoaded = false;
-    });
-
-    final query = '${track.name} ${track.artistName}';
-
-    try {
-      // Fetch from all sources in parallel
-      final results = await Future.wait([
-        YTMusicService()
-            .searchSongs(query)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        YouTubeService()
-            .searchVideosAsMap(query, limit: 5)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        JioSaavnService()
-            .searchAlternatives(query)
-            .catchError((_) => <JioSaavnTrack>[]),
-        sourcePreferenceService.getPreference(track.id),
-      ]);
-
-      // Load current preference
-      final savedPref = results[3] as PreferredTrack?;
-
-      if (mounted) {
-        setState(() {
-          _ytMusicResults = List<Map<String, dynamic>>.from(results[0] as List);
-          _youtubeResults = List<Map<String, dynamic>>.from(results[1] as List);
-          _jiosaavnResults = List<JioSaavnTrack>.from(results[2] as List);
-          _currentPreferredTrack = savedPref;
-          _relatedLoading = false;
-          _relatedLoaded = true;
-        });
-      }
-    } catch (e) {
-      print('❌ Failed to load related sources: $e');
-      if (mounted) {
-        setState(() {
-          _relatedLoading = false;
-          _relatedLoaded = true;
-        });
-      }
-    }
-  }
-
-  Future<void> _togglePreference({
-    required String spotifyTrackId,
-    required String source,
-    required String resultId,
-    required String title,
-    String? url,
-  }) async {
-    if (spotifyTrackId.isEmpty) return;
-
-    // Check if this specific result is already preferred
-    final isCurrentlyPreferred = _currentPreferredTrack != null &&
-        _currentPreferredTrack!.source == source &&
-        _currentPreferredTrack!.id == resultId;
-
-    if (isCurrentlyPreferred) {
-      // Remove preference
-      await sourcePreferenceService.removePreference(spotifyTrackId);
-      setState(() => _currentPreferredTrack = null);
-    } else {
-      // Check if there's an existing download and delete it
-      final downloadService = DownloadService();
-      await downloadService.init();
-      final existingDownload = downloadService.getDownload(spotifyTrackId);
-
-      if (existingDownload != null) {
-        await downloadService.deleteDownload(spotifyTrackId);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                  'Cleared old cache for "${existingDownload.trackInfo.name}"'),
-              backgroundColor: Colors.orange,
-              duration: const Duration(seconds: 2),
-            ),
-          );
-        }
-      }
-
-      // Set new preference with specific track
-      final preferred = PreferredTrack(
-        source: source,
-        id: resultId,
-        title: title,
-        url: url,
-      );
-      await sourcePreferenceService.setPreference(spotifyTrackId, preferred);
-      setState(() => _currentPreferredTrack = preferred);
-    }
   }
 
   void _showOptionsMenu() {

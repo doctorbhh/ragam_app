@@ -5,6 +5,7 @@ import '../../models/track.dart';
 import '../../services/download_service.dart';
 import '../../services/library_service.dart';
 import '../theme/glass_theme.dart';
+import '../widgets/offline_aware_image.dart';
 import 'player_screen.dart';
 
 /// Playlist/Album detail screen showing all tracks with queue support
@@ -346,13 +347,11 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
               background: Stack(
                 fit: StackFit.expand,
                 children: [
-                  widget.imageUrl != null
-                      ? Image.network(
-                          widget.imageUrl!,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => _buildDefaultCover(),
-                        )
-                      : _buildDefaultCover(),
+                  safeNetworkImage(
+                    widget.imageUrl,
+                    fit: BoxFit.cover,
+                    placeholder: _buildDefaultCover(),
+                  ),
                   Container(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -530,10 +529,14 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
               width: 44,
               height: 44,
               color: Colors.grey[800],
-              child: imageUrl != null
-                  ? Image.network(imageUrl, fit: BoxFit.cover)
-                  : const Icon(Icons.music_note,
-                      color: Colors.white54, size: 24),
+              child: safeNetworkImage(
+                imageUrl,
+                width: 44,
+                height: 44,
+                fit: BoxFit.cover,
+                placeholder: const Icon(Icons.music_note,
+                    color: Colors.white54, size: 24),
+              ),
             ),
           ),
         ],

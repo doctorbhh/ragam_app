@@ -9,7 +9,7 @@ import '../models/track.dart';
 import 'youtube_service.dart';
 import 'jiosaavn_service.dart';
 import 'ytmusic_service.dart';
-import 'stream_cache_service.dart';
+
 import 'streaming_server.dart';
 import 'settings_service.dart';
 import 'download_service.dart';
@@ -20,57 +20,67 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:home_widget/home_widget.dart';
 import 'home_widget_service.dart';
 
-// Background Callback for Home Widget
 @pragma('vm:entry-point')
 Future<void> _homeWidgetBackgroundCallback(Uri? uri) async {
   if (uri == null) return;
-  print('📱 Widget Callback: $uri');
+  debugPrint('[HomeWidget] Callback: $uri');
 
   final audioPlayer = AudioPlayerService();
-  if (uri.host == 'playpause') {
-    if (audioPlayer.player.state.playing) {
-      await audioPlayer.player.pause();
-    } else {
-      await audioPlayer.player.play();
-    }
-  } else if (uri.host == 'next') {
-    await audioPlayer.playNext();
-  } else if (uri.host == 'prev') {
-    await audioPlayer.playPrevious();
+  switch (uri.host) {
+    case 'playpause':
+      if (audioPlayer.player.state.playing) {
+        await audioPlayer.pause();
+      } else {
+        await audioPlayer.play();
+      }
+      break;
+    case 'next':
+      await audioPlayer.playNext();
+      break;
+    case 'prev':
+      await audioPlayer.playPrevious();
+      break;
   }
 }
 
 /// Audio source types
 enum AudioSourceType { ytmusic, youtube, jiosaavn }
 
-/// Audio Player Service with queue, shuffle, repeat, and preload support
-/// Extends ChangeNotifier for reactive UI updates
+/// Reactive audio player with queue, shuffle, repeat, preloading, and
+/// multi-source playback (YT Music, YouTube, JioSaavn).
 class AudioPlayerService extends ChangeNotifier {
-  // Singleton pattern with factory constructor
+  // ─── Constants ─────────────────────────────────────
+  static const bool _verbose = true;
+  static const int _bufferSizeBytes = 32 * 1024 * 1024;
+  static const double _preloadRatioWifi = 0.80;
+  static const double _preloadRatioCellular = 0.90;
+  static const int _stateSaveIntervalSec = 5;
+  static const int _autoCacheDelaySec = 10;
+  static const int _maxSkipAttempts = 5;
+  static const int _maxEndlessTracks = 15;
+  static const int _restartThresholdSec = 3;
+  static const int _retryDelayMs = 1500;
+  static const int _videoIdLength = 11;
+  static const int _minDurationForPreloadSec = 10;
+  static const String _stateKey = 'player_state';
+
+  // ─── Singleton ─────────────────────────────────────
   static AudioPlayerService? _instance;
 
   factory AudioPlayerService() {
-    if (_instance == null) {
-      _instance = AudioPlayerService._internal();
-      print('🆕 Created AudioPlayerService singleton: ${_instance.hashCode}');
-    } else {
-      print('♻️ Returning AudioPlayerService singleton: ${_instance.hashCode}');
-    }
+    _instance ??= AudioPlayerService._internal();
     return _instance!;
   }
 
+  // ─── Dependencies ──────────────────────────────────
   late final Player _player;
   final YouTubeService _youtubeService = YouTubeService();
   final JioSaavnService _jiosaavnService = JioSaavnService();
   final YTMusicService _ytMusicService = YTMusicService();
-  final StreamCacheService _cacheService = StreamCacheService();
   final DownloadService _downloadService = DownloadService();
   final StreamingServer _server = StreamingServer.instance;
 
-  // Expose cache service for downloads
-  StreamCacheService get cacheService => _cacheService;
-
-  // Current track info
+  // ─── Current Track State ───────────────────────────
   Track? _currentTrack;
   Track? get currentTrack => _currentTrack;
 
@@ -83,7 +93,7 @@ class AudioPlayerService extends ChangeNotifier {
   AudioSourceType? _currentSource;
   AudioSourceType? get currentSource => _currentSource;
 
-  // Queue system
+  // ─── Queue ─────────────────────────────────────────
   List<Track> _queue = [];
   List<Track> get queue => List.unmodifiable(_queue);
 
@@ -93,79 +103,78 @@ class AudioPlayerService extends ChangeNotifier {
   bool _isShuffled = false;
   bool get isShuffled => _isShuffled;
 
-  int _repeatMode = 0; // 0: off, 1: all, 2: one
+  /// 0 = off, 1 = repeat all, 2 = repeat one
+  int _repeatMode = 0;
   int get repeatMode => _repeatMode;
 
-  // Preloaded next track URL
-  String?
-      _preloadedNextUrl; // Deprecated, kept for safety but unused in new logic
+  // ─── Preload State ─────────────────────────────────
   String? _preloadedTrackId;
   String? _preloadedVideoId;
   String? _preloadedJioSaavnUrl;
   bool _isPreloading = false;
 
-  // Loading state for UI
+  // ─── Loading / Retry / Buffering / Switch ──────────
   bool _isLoading = false;
   bool get isLoading => _isLoading;
+
+  bool _isBuffering = false;
+  bool get isBuffering => _isBuffering;
+
+  bool _switchedToLocal = false;
 
   Player get player => _player;
   bool _isRetrying = false;
   int _retryCount = 0;
 
-  // State persistence
+  // ─── Persistence ───────────────────────────────────
   DateTime _lastStateSave = DateTime.now();
-  static const _stateKey = 'player_state';
   int? _savedPositionMs;
 
-  // Audio handler for media notifications (initialized internally)
+  // ─── Audio Handler ─────────────────────────────────
   MobileAudioHandler? _audioHandler;
-
-  // Completer to track initialization status
   final Completer<void> _initCompleter = Completer<void>();
   Future<void> get initializationDone => _initCompleter.future;
 
-  /// Update media notification with current track info
-  void _updateNotification() {
-    print('🔔 _updateNotification called');
-    final track = _currentTrack;
-    if (track == null) {
-      print('⚠️ _updateNotification: track is null');
-      return;
-    }
-    if (_audioHandler == null) {
-      print('⚠️ _updateNotification: _audioHandler is null');
-      return;
-    }
+  // ─── Stream Subscriptions (FEAT-3) ─────────────────
+  final List<StreamSubscription> _subscriptions = [];
 
-    print('🔔 Sending MediaItem for: ${track.name}');
-    _audioHandler!.addItem(MediaItem(
-      id: track.id,
-      title: track.name,
-      artist: track.artistName,
-      album: track.albumName ?? '',
-      duration: Duration(milliseconds: track.durationMs ?? 0),
-      artUri: track.albumArtUrl != null ? Uri.parse(track.albumArtUrl!) : null,
-      playable: true,
-    ));
-    print('📱 Updated media notification: ${track.name}');
+  // ─── Logging ───────────────────────────────────────
+  void _log(String message) {
+    if (_verbose) debugPrint('[AudioPlayer] $message');
   }
+
+  // ─── Construction & Initialization ─────────────────
 
   AudioPlayerService._internal() {
     _player = Player(
       configuration: const PlayerConfiguration(
         title: 'Ragam',
-        bufferSize: 32 * 1024 * 1024,
+        bufferSize: _bufferSizeBytes,
       ),
     );
-
     _initialize();
     _setupListeners();
   }
 
   Future<void> _initialize() async {
     await _server.start();
+    await _initAudioHandler();
+    await _configureAudioSession();
 
-    // Initialize AudioService handler INSIDE the player service
+    _log('Audio player ready with queue support');
+
+    if (!_initCompleter.isCompleted) {
+      _initCompleter.complete();
+      _log('Initialization complete — ready for playback');
+    }
+
+    HomeWidget.setAppGroupId('group.com.example.ragam');
+    HomeWidget.registerInteractivityCallback(_homeWidgetBackgroundCallback);
+
+    await restorePlayerState();
+  }
+
+  Future<void> _initAudioHandler() async {
     try {
       _audioHandler = await AudioService.init(
         builder: () => MobileAudioHandler(this),
@@ -180,11 +189,13 @@ class AudioPlayerService extends ChangeNotifier {
           artDownscaleHeight: 300,
         ),
       );
-      print('✅ AudioService handler initialized internally');
+      _log('AudioService handler initialized');
     } catch (e) {
-      print('⚠️ AudioService init failed: $e');
+      _log('AudioService init failed: $e');
     }
+  }
 
+  Future<void> _configureAudioSession() async {
     final session = await AudioSession.instance;
     await session.configure(const AudioSessionConfiguration(
       avAudioSessionCategory: AVAudioSessionCategory.playback,
@@ -197,84 +208,109 @@ class AudioPlayerService extends ChangeNotifier {
       androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
       androidWillPauseWhenDucked: true,
     ));
-
-    print('✅ Audio player ready with queue support');
-
-    // Mark initialization as complete
-    if (!_initCompleter.isCompleted) {
-      _initCompleter.complete();
-      print('✅ Initialization complete - ready for playback');
-    }
-
-    // Initialize Home Widget
-    HomeWidget.setAppGroupId('group.com.example.ragam');
-    HomeWidget.registerInteractivityCallback(_homeWidgetBackgroundCallback);
-
-    // Restore previous player state
-    await restorePlayerState();
   }
+
+  // ─── Stream Listeners (FEAT-3: stored for cleanup) ─
 
   void _setupListeners() {
-    _player.stream.playing.listen((playing) {
-      print('🎵 Playing: $playing');
+    _subscriptions.add(_player.stream.playing.listen((playing) {
+      _log('Playing: $playing');
       notifyListeners();
       HomeWidgetService.updateWidget(track: _currentTrack, isPlaying: playing);
-    });
+    }));
 
-    _player.stream.duration.listen((duration) {
+    _subscriptions.add(_player.stream.duration.listen((duration) {
       if (duration.inSeconds > 0) {
-        print(
-            '⏱️ Duration: ${duration.inMinutes}:${(duration.inSeconds % 60).toString().padLeft(2, '0')}');
+        _log(
+            'Duration: ${duration.inMinutes}:${(duration.inSeconds % 60).toString().padLeft(2, '0')}');
         notifyListeners();
       }
-    });
+    }));
 
-    // Listen for position to preload next track & save state
-    _player.stream.position.listen((position) async {
-      final duration = _player.state.duration;
+    _subscriptions.add(_player.stream.position.listen(_onPositionChanged));
 
-      // Update Widget Position (Throttled could be better, but we do every second here)
-      if (duration.inSeconds > 0 && position.inSeconds % 1 == 0) {
-        HomeWidgetService.updateWidget(
-            track: _currentTrack,
-            isPlaying: _player.state.playing,
-            position: position,
-            duration: duration);
-      }
-
-      if (duration.inSeconds > 10) {
-        final remaining = duration - position;
-        if (remaining.inSeconds <= 5 && remaining.inSeconds > 0) {
-          await _preloadNextTrack();
-        }
-      }
-      // Save state every 5 seconds
-      final now = DateTime.now();
-      if (now.difference(_lastStateSave).inSeconds >= 5) {
-        _lastStateSave = now;
-        _savePlayerState();
-      }
-    });
-
-    // Auto-play next track when current ends
-    _player.stream.completed.listen((completed) async {
+    _subscriptions.add(_player.stream.completed.listen((completed) async {
       if (completed) {
-        print('🔄 Track completed, playing next...');
+        _log('Track completed, playing next…');
         await playNext();
       }
-    });
+    }));
 
-    _player.stream.buffering.listen((buffering) {
-      if (buffering) print('⏳ Buffering...');
-    });
+    // FEAT-1: expose buffering state to UI
+    _subscriptions.add(_player.stream.buffering.listen((buffering) {
+      _isBuffering = buffering;
+      if (buffering) _log('Buffering…');
+      notifyListeners();
+    }));
 
-    _player.stream.error.listen((error) {
-      print('❌ Player Error: $error');
-      _handlePlaybackError();
-    });
+    _subscriptions.add(_player.stream.error.listen((error) {
+      _log('Player stream error: $error');
+      if (_currentTrack != null && !_isRetrying) {
+        _retryWithFallback(_currentTrack!);
+      }
+    }));
   }
 
-  /// Set queue from a list of tracks
+  Future<void> _onPositionChanged(Duration position) async {
+    final duration = _player.state.duration;
+
+    if (duration.inSeconds > 0) {
+      HomeWidgetService.updateWidget(
+        track: _currentTrack,
+        isPlaying: _player.state.playing,
+        position: position,
+        duration: duration,
+      );
+    }
+
+    _preloadIfNeeded(position, duration);
+    _throttledStateSave();
+  }
+
+  void _preloadIfNeeded(Duration position, Duration duration) {
+    if (duration.inSeconds <= _minDurationForPreloadSec) return;
+
+    final ratio = position.inMilliseconds / duration.inMilliseconds;
+    final triggerRatio =
+        audioCacheService.networkMonitor.state == NetworkState.wifi
+            ? _preloadRatioWifi
+            : _preloadRatioCellular;
+
+    if (ratio >= triggerRatio &&
+        !_isPreloading &&
+        audioCacheService.networkMonitor.state != NetworkState.offline) {
+      _preloadNextTrack();
+    }
+  }
+
+  void _throttledStateSave() {
+    final now = DateTime.now();
+    if (now.difference(_lastStateSave).inSeconds >= _stateSaveIntervalSec) {
+      _lastStateSave = now;
+      _savePlayerState();
+    }
+  }
+
+  // ─── Media Notification ────────────────────────────
+
+  void _updateNotification() {
+    final track = _currentTrack;
+    if (track == null || _audioHandler == null) return;
+
+    _audioHandler!.addItem(MediaItem(
+      id: track.id,
+      title: track.name,
+      artist: track.artistName,
+      album: track.albumName ?? '',
+      duration: Duration(milliseconds: track.durationMs ?? 0),
+      artUri: track.albumArtUrl != null ? Uri.parse(track.albumArtUrl!) : null,
+      playable: true,
+    ));
+    _log('Updated notification: ${track.name}');
+  }
+
+  // ─── Queue Management ──────────────────────────────
+
   void setQueue(List<Track> tracks,
       {int startIndex = 0, bool shuffle = false}) {
     _queue = List.from(tracks);
@@ -282,56 +318,77 @@ class AudioPlayerService extends ChangeNotifier {
     _isShuffled = shuffle;
 
     if (shuffle && _queue.isNotEmpty) {
-      // Shuffle ALL tracks and start from a random position
       _queue.shuffle(Random());
-      _currentIndex = 0; // Start from first (which is now random)
+      _currentIndex = 0;
     }
 
-    print('📋 Queue set: ${_queue.length} tracks, shuffle: $shuffle');
+    _log('Queue set: ${_queue.length} tracks, shuffle: $shuffle');
     notifyListeners();
   }
 
-  /// Add track to queue
   void addToQueue(Track track) {
+    _log('Added to queue: ${track.name}');
     _queue.add(track);
     notifyListeners();
   }
 
-  /// Clear queue
   void clearQueue() {
+    _log('Cleared queue');
     _queue.clear();
     _currentIndex = -1;
     notifyListeners();
   }
 
-  /// Toggle shuffle - reshuffles remaining tracks
   void toggleShuffle() {
     _isShuffled = !_isShuffled;
 
     if (_isShuffled && _queue.isNotEmpty && _currentIndex >= 0) {
-      // Get remaining tracks (after current)
       final current = _currentTrack;
-      final remaining = _queue.sublist(_currentIndex + 1);
-      remaining.shuffle(Random());
-
-      // Rebuild queue: played + current + shuffled remaining
+      final remaining = _queue.sublist(_currentIndex + 1)..shuffle(Random());
       final played = _queue.sublist(0, _currentIndex);
       _queue = [...played, if (current != null) current, ...remaining];
       if (current != null) _currentIndex = played.length;
     }
 
-    print('🔀 Shuffle: $_isShuffled');
+    _log('Shuffle: $_isShuffled');
     notifyListeners();
   }
 
-  /// Cycle repeat mode
   void cycleRepeat() {
     _repeatMode = (_repeatMode + 1) % 3;
-    print('🔁 Repeat mode: $_repeatMode');
+    _log('Repeat mode: $_repeatMode');
     notifyListeners();
   }
 
-  /// Preload next track
+  void removeFromQueue(int index) {
+    if (index < 0 || index >= _queue.length) return;
+
+    final removed = _queue.removeAt(index);
+    _log('Removed from queue: ${removed.name}');
+
+    if (index < _currentIndex) {
+      _currentIndex--;
+    } else if (index == _currentIndex && _currentIndex >= _queue.length) {
+      _currentIndex = _queue.length - 1;
+    }
+
+    notifyListeners();
+  }
+
+  // ─── Index Helpers ─────────────────────────────────
+
+  int _getNextIndex() {
+    if (_queue.isEmpty) return -1;
+    if (_repeatMode == 2) return _currentIndex; // Repeat one
+    final next = _currentIndex + 1;
+    if (next >= _queue.length) {
+      return _repeatMode == 1 ? 0 : -1; // Repeat all or end
+    }
+    return next;
+  }
+
+  // ─── Preloading ────────────────────────────────────
+
   Future<void> _preloadNextTrack() async {
     if (_isPreloading || _queue.isEmpty) return;
 
@@ -341,226 +398,165 @@ class AudioPlayerService extends ChangeNotifier {
     _isPreloading = true;
     try {
       final nextTrack = _queue[nextIndex];
-      // Don't preload if already loaded
-      if (_preloadedTrackId == nextTrack.id) return;
 
-      print('🔄 Preloading: ${nextTrack.name}');
-
-      // Clear previous preload
-      _preloadedTrackId = null;
-      _preloadedVideoId = null;
-      _preloadedJioSaavnUrl = null;
-
-      // Check user preference for this track (same logic as playTrack)
-      await sourcePreferenceService.init();
-      final savedPreference =
-          await sourcePreferenceService.getPreference(nextTrack.id);
-
-      PreferredAudioSource source = PreferredAudioSource.ytmusic;
-
-      if (savedPreference != null) {
-        if (savedPreference.source == 'jiosaavn') {
-          source = PreferredAudioSource.jiosaavn;
-        } else {
-          source = PreferredAudioSource.ytmusic; // or youtube
-        }
-      } else {
-        source = await settingsService.getAudioSource();
+      // BUG-2 FIX: early-return without leaking _isPreloading
+      if (_preloadedTrackId == nextTrack.id) {
+        _isPreloading = false;
+        return;
       }
 
-      if (source == PreferredAudioSource.jiosaavn) {
-        // Preload JioSaavn
-        final url = await _jiosaavnService.getAudioUrl(
-          nextTrack.name,
-          nextTrack.artistName,
-        );
-        if (url != null && url.isNotEmpty) {
-          _preloadedTrackId = nextTrack.id;
-          _preloadedJioSaavnUrl = url;
-          print('✅ Preloaded JioSaavn: ${nextTrack.name}');
-        }
-      } else {
-        // Preload YouTube/YTMusic
-        // 1. Get Video ID
-        String? videoId;
-        if (savedPreference != null && savedPreference.id.isNotEmpty) {
-          videoId = savedPreference.id;
-        } else {
-          videoId = await _ytMusicService.searchTrack(
-            nextTrack.name,
-            nextTrack.artistName,
-            durationMs: nextTrack.durationMs,
-          );
-          if (videoId == null) {
-            videoId = await _youtubeService.searchTrack(
-              nextTrack.name,
-              nextTrack.artistName,
-              durationMs: nextTrack.durationMs,
-            );
-          }
-        }
+      // CACHE-1: skip network preload if already cached on disk
+      await audioCacheService.init();
+      final cachedPath = await audioCacheService.getCachedPath(nextTrack.id);
+      if (cachedPath != null) {
+        _log('Preload skipped — already cached: ${nextTrack.name}');
+        _isPreloading = false;
+        return;
+      }
 
-        // 2. Fetch Stream Info if we have ID
-        if (videoId != null) {
-          // Check if already in server
-          if (!_server.hasSource(videoId)) {
-            final streamInfo =
-                await _youtubeService.getAudioStreamInfo(videoId);
-            if (streamInfo != null) {
-              _server.setSource(videoId, streamInfo);
-            }
-          }
-          _preloadedTrackId = nextTrack.id;
-          _preloadedVideoId = videoId;
-          print('✅ Preloaded YouTube: ${nextTrack.name}');
-        }
+      // Also skip if downloaded
+      await _downloadService.init();
+      if (_downloadService.isDownloaded(nextTrack.id)) {
+        _log('Preload skipped — already downloaded: ${nextTrack.name}');
+        _isPreloading = false;
+        return;
+      }
+
+      _log('Preloading: ${nextTrack.name}');
+      _clearPreloadState();
+
+      final resolved = await _resolveAudioSource(nextTrack);
+
+      if (resolved.source == PreferredAudioSource.jiosaavn) {
+        await _preloadFromJioSaavn(nextTrack);
+      } else {
+        await _preloadFromYouTube(nextTrack, resolved.preference);
       }
     } catch (e) {
-      print('⚠️ Preload failed: $e');
+      _log('Preload failed: $e');
     } finally {
+      _startBackgroundPrefetch(_getNextIndex());
       _isPreloading = false;
     }
   }
 
-  int _getNextIndex() {
-    if (_queue.isEmpty) return -1;
-    if (_repeatMode == 2) return _currentIndex; // Repeat one
-
-    int next = _currentIndex + 1;
-    if (next >= _queue.length) {
-      if (_repeatMode == 1) return 0; // Repeat all
-      return -1; // End of queue
-    }
-    return next;
+  void _clearPreloadState() {
+    _preloadedTrackId = null;
+    _preloadedVideoId = null;
+    _preloadedJioSaavnUrl = null;
   }
 
-  /// Play next track in queue
+  Future<void> _preloadFromJioSaavn(Track track) async {
+    final url = await _jiosaavnService.getAudioUrl(
+      track.name,
+      track.artistName,
+    );
+    if (url != null && url.isNotEmpty) {
+      _preloadedTrackId = track.id;
+      _preloadedJioSaavnUrl = url;
+      _log('Preloaded JioSaavn: ${track.name}');
+    }
+  }
+
+  Future<void> _preloadFromYouTube(
+      Track track, PreferredTrack? savedPreference) async {
+    String? videoId;
+    if (savedPreference != null && savedPreference.id.isNotEmpty) {
+      videoId = savedPreference.id;
+    } else {
+      videoId = await _searchVideoId(track);
+    }
+
+    if (videoId != null) {
+      if (!_server.hasSource(videoId)) {
+        final streamInfo = await _youtubeService.getAudioStreamInfo(videoId);
+        if (streamInfo != null) {
+          _server.setSource(videoId, streamInfo);
+        }
+      }
+      _preloadedTrackId = track.id;
+      _preloadedVideoId = videoId;
+      _log('Preloaded YouTube: ${track.name}');
+    }
+  }
+
+  void _startBackgroundPrefetch(int nextIndex) {
+    if (nextIndex < 0 || nextIndex >= _queue.length) return;
+
+    if (_preloadedVideoId != null && _preloadedTrackId != null) {
+      final serverUrl = _server.getStreamUrl(_preloadedVideoId!);
+      audioCacheService
+          .cacheAudio(_preloadedTrackId!, serverUrl,
+              track: _queue[nextIndex], isPrefetch: true)
+          .then((path) {
+        if (path != null) _log('Prefetched audio to disk: $_preloadedTrackId');
+      });
+    } else if (_preloadedJioSaavnUrl != null && _preloadedTrackId != null) {
+      audioCacheService
+          .cacheAudio(_preloadedTrackId!, _preloadedJioSaavnUrl!,
+              track: _queue[nextIndex], isPrefetch: true)
+          .then((path) {
+        if (path != null) _log('Prefetched audio to disk: $_preloadedTrackId');
+      });
+    }
+  }
+
+  /// Search YT Music first, fall back to YouTube.
+  Future<String?> _searchVideoId(Track track) async {
+    final ytMusicId = await _ytMusicService.searchTrack(
+      track.name,
+      track.artistName,
+      durationMs: track.durationMs,
+    );
+    if (ytMusicId != null) return ytMusicId;
+
+    return _youtubeService.searchTrack(
+      track.name,
+      track.artistName,
+      durationMs: track.durationMs,
+    );
+  }
+
+  // ─── Navigation ────────────────────────────────────
+
   Future<void> playNext() async {
     if (_queue.isEmpty) return;
 
-    // Try up to 5 times to find a valid (non-empty name) track
-    int attempts = 0;
-    while (attempts < 5) {
+    for (var attempt = 0; attempt < _maxSkipAttempts; attempt++) {
       final nextIndex = _getNextIndex();
       if (nextIndex < 0) {
-        // Queue exhausted — try endless playback
-        final queued = await _tryEndlessPlayback();
-        if (queued) {
-          // New tracks were added, get the next index again
+        if (await _tryEndlessPlayback()) {
           final newNext = _getNextIndex();
           if (newNext >= 0) {
             _currentIndex = newNext;
-            final nextTrack = _queue[_currentIndex];
-            print('♾️ Endless: playing ${nextTrack.name}');
-            await playTrack(nextTrack);
+            _log('Endless: playing ${_queue[_currentIndex].name}');
+            await playTrack(_queue[_currentIndex]);
             return;
           }
         }
-        print('📋 End of queue');
+        _log('End of queue');
         return;
       }
 
       _currentIndex = nextIndex;
       final nextTrack = _queue[_currentIndex];
 
-      // Skip tracks with empty names (unavailable)
       if (nextTrack.name.isEmpty) {
-        print('⏩ Skipping unavailable track at index $_currentIndex');
-        attempts++;
+        _log('Skipping unavailable track at index $_currentIndex');
         continue;
       }
 
-      print('⏭️ Playing next: ${nextTrack.name}');
+      _log('Playing next: ${nextTrack.name}');
       await playTrack(nextTrack);
       return;
     }
-    print('⚠️ Could not find a playable track after $attempts attempts');
+    _log('Could not find a playable track after $_maxSkipAttempts attempts');
   }
 
-  /// Try to auto-queue related songs from YT Music (endless playback).
-  /// Returns true if new tracks were added to the queue.
-  Future<bool> _tryEndlessPlayback() async {
-    try {
-      final endlessEnabled = await settingsService.getEndlessPlayback();
-      if (!endlessEnabled) return false;
-
-      // Need a current track with a videoId
-      final videoId = _currentVideoId ?? _currentTrack?.id;
-      if (videoId == null || videoId.length != 11) return false;
-
-      print('♾️ Endless playback: fetching watch playlist for $videoId');
-      final watchPlaylist = await _ytMusicService.getWatchPlaylist(videoId);
-      final tracks =
-          watchPlaylist['tracks'] as List<Map<String, dynamic>>? ?? [];
-
-      if (tracks.isEmpty) {
-        print('♾️ No tracks in watch playlist');
-        return false;
-      }
-
-      print('♾️ Watch playlist returned ${tracks.length} tracks');
-
-      // Collect existing queue IDs + current videoId to avoid duplicates
-      final existingIds = _queue.map((t) => t.id).toSet();
-      existingIds.add(videoId); // Don't re-add the currently playing song
-
-      final newTracks = <Track>[];
-      for (final song in tracks) {
-        final id = song['videoId'] as String?;
-        if (id == null || existingIds.contains(id)) continue;
-
-        newTracks.add(Track(
-          id: id,
-          name: song['title'] as String? ?? '',
-          artistName: song['artist'] as String? ?? '',
-          albumArtUrl: song['thumbnail'] as String?,
-          durationMs: song['duration_ms'] as int? ?? 0,
-        ));
-      }
-
-      if (newTracks.isEmpty) {
-        print('♾️ All watch playlist tracks already in queue');
-        return false;
-      }
-
-      // Add up to 15 related tracks
-      final toAdd = newTracks.take(15).toList();
-      _queue.addAll(toAdd);
-      print('♾️ Added ${toAdd.length} tracks to queue from watch playlist');
-      notifyListeners();
-      return true;
-    } catch (e) {
-      print('♾️ Endless playback error: $e');
-      return false;
-    }
-  }
-
-  /// Proactively fetch and queue related songs when a track starts playing.
-  /// Runs in the background (fire-and-forget) so it doesn't block playback.
-  void _eagerEndlessPlayback() {
-    // Only fetch if there are no upcoming tracks after the current one
-    final hasUpcoming = _currentIndex >= 0 && _currentIndex < _queue.length - 1;
-    if (hasUpcoming) return;
-
-    // Fire-and-forget — don't await
-    Future(() async {
-      try {
-        final added = await _tryEndlessPlayback();
-        if (added) {
-          print('♾️ Eager: related songs added to queue');
-        }
-      } catch (e) {
-        print('♾️ Eager endless error: $e');
-      }
-    });
-  }
-
-  /// Play previous track in queue
   Future<void> playPrevious() async {
     if (_queue.isEmpty) return;
 
-    // If more than 3 seconds in, restart current track
-    if (_player.state.position.inSeconds > 3) {
+    if (_player.state.position.inSeconds > _restartThresholdSec) {
       await seek(Duration.zero);
       return;
     }
@@ -571,317 +567,481 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
-  /// Play a specific track from queue by index
   Future<void> playFromQueue(int index) async {
     if (index < 0 || index >= _queue.length) return;
 
     final track = _queue[index];
-    // Skip unavailable tracks
     if (track.name.isEmpty) {
-      print('⏩ Track at index $index is unavailable, skipping to next');
+      _log('Track at index $index is unavailable, skipping');
       _currentIndex = index;
       await playNext();
       return;
     }
 
     _currentIndex = index;
-    print('🎵 Playing from queue index $index: ${track.name}');
+    _log('Playing from queue index $index: ${track.name}');
     await playTrack(track);
   }
 
-  /// Remove a track from queue by index
-  void removeFromQueue(int index) {
-    if (index < 0 || index >= _queue.length) return;
+  // ─── Endless Playback ──────────────────────────────
 
-    final removed = _queue.removeAt(index);
-    print('🗑️ Removed from queue: ${removed.name}');
-
-    // Adjust current index if needed
-    if (index < _currentIndex) {
-      _currentIndex--;
-    } else if (index == _currentIndex && _currentIndex >= _queue.length) {
-      _currentIndex = _queue.length - 1;
-    }
-
-    notifyListeners();
-  }
-
-  Future<void> _handlePlaybackError() async {
-    if (_isRetrying || _currentTrack == null) return;
-    _isRetrying = true;
-
+  Future<bool> _tryEndlessPlayback() async {
     try {
-      if (_currentSource == AudioSourceType.youtube) {
-        print('🔄 Trying JioSaavn fallback...');
-        final track = _currentTrack!;
-        final jiosaavnUrl = await _jiosaavnService.getAudioUrl(
-          track.name,
-          track.artistName,
-        );
+      final endlessEnabled = await settingsService.getEndlessPlayback();
+      if (!endlessEnabled) return false;
 
-        if (jiosaavnUrl != null && jiosaavnUrl.isNotEmpty) {
-          print('🎵 Playing from JioSaavn');
-          _currentSource = AudioSourceType.jiosaavn;
-          await _player.open(Media(jiosaavnUrl), play: true);
-          print('✅ JioSaavn playback started');
-          notifyListeners();
-          return;
-        }
+      final videoId = _currentVideoId ?? _currentTrack?.id;
+      if (videoId == null || videoId.length != _videoIdLength) return false;
+
+      _log('Endless: fetching watch playlist for $videoId');
+      final watchPlaylist = await _ytMusicService.getWatchPlaylist(videoId);
+      final tracks =
+          watchPlaylist['tracks'] as List<Map<String, dynamic>>? ?? [];
+
+      if (tracks.isEmpty) {
+        _log('No tracks in watch playlist');
+        return false;
       }
-      print('❌ All sources failed');
-    } catch (e) {
-      print('❌ Fallback error: $e');
-    } finally {
-      _isRetrying = false;
-    }
-  }
 
-  /// Play a track - respects user's preferred source
-  Future<void> playTrack(Track track) async {
-    // Wait for AudioHandler to be ready before doing anything
-    await initializationDone;
+      _log('Watch playlist returned ${tracks.length} tracks');
 
-    try {
-      _currentTrack = track;
-      _currentVideoTitle = track.name;
-      _isRetrying = false;
-      _isLoading = true; // Start loading
-      print('🎵 Playing: ${track.name} by ${track.artistName}');
+      final existingIds = _queue.map((t) => t.id).toSet()..add(videoId);
+      final newTracks = _buildEndlessTracks(tracks, existingIds);
 
-      // Notify UI immediately about track change and loading state
+      if (newTracks.isEmpty) {
+        _log('All watch playlist tracks already in queue');
+        return false;
+      }
+
+      final toAdd = newTracks.take(_maxEndlessTracks).toList();
+      _queue.addAll(toAdd);
+      _log('Added ${toAdd.length} tracks from watch playlist');
       notifyListeners();
+      return true;
+    } catch (e) {
+      _log('Endless playback error: $e');
+      return false;
+    }
+  }
 
-      // Update media notification immediately
-      _updateNotification();
+  List<Track> _buildEndlessTracks(
+      List<Map<String, dynamic>> songs, Set<String> existingIds) {
+    final result = <Track>[];
+    for (final song in songs) {
+      final id = song['videoId'] as String?;
+      if (id == null || existingIds.contains(id)) continue;
+      result.add(Track(
+        id: id,
+        name: song['title'] as String? ?? '',
+        artistName: song['artist'] as String? ?? '',
+        albumArtUrl: song['thumbnail'] as String?,
+        durationMs: song['duration_ms'] as int? ?? 0,
+      ));
+    }
+    return result;
+  }
 
-      // Update Home Widget
-      HomeWidgetService.updateWidget(
-          track: track,
-          isPlaying: true,
-          duration: Duration(milliseconds: track.durationMs ?? 0),
-          position: Duration.zero);
-
-      await _player.stop();
-
-      // Initialize download service & check for offline file (permanent)
-      await _downloadService.init();
-      if (_downloadService.isDownloaded(track.id)) {
-        final path = _downloadService.getDownloadedPath(track.id);
-        if (path != null) {
-          print('📂 Found downloaded file for: ${track.name}');
-          await playLocalFile(path, track);
-          return;
-        }
-      }
-
-      // Check audio cache (temporary cached files)
-      await audioCacheService.init();
-      final cachedPath = await audioCacheService.getCachedPath(track.id);
-      if (cachedPath != null) {
-        print('💾 Found cached file for: ${track.name}');
-        await playLocalFile(cachedPath, track);
-        return;
-      }
-
-      // CHECK PRELOAD
-      if (_preloadedTrackId == track.id) {
-        if (_preloadedJioSaavnUrl != null) {
-          print('🚀 Using preloaded JioSaavn URL');
-          await _playFromJioSaavn(_preloadedJioSaavnUrl!, track: track);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        } else if (_preloadedVideoId != null) {
-          print('🚀 Using preloaded YouTube ID');
-          await playYouTubeVideo(_preloadedVideoId!, track.name, track: track);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        }
-      }
-
-      // Check for track-specific preference (user selected a specific source)
+  /// Resolve `_currentVideoId` for a track so endless playback can fetch
+  /// related songs even for cached tracks.
+  Future<void> _resolveVideoIdForTrack(Track track) async {
+    if (track.id.length == _videoIdLength) {
+      _currentVideoId = track.id;
+      return;
+    }
+    try {
       await sourcePreferenceService.init();
-      final savedPreference =
-          await sourcePreferenceService.getPreference(track.id);
-
-      // If track ID is already a YouTube videoId (from YT Music), play directly
-      // This avoids broken searches like "SongName Unknown" when artist is missing
-      if (track.id.length == 11 && savedPreference == null) {
-        print(
-            '🎯 Track ID looks like a videoId, playing directly: ${track.id}');
-        sourcePreferenceService.setPreference(
-          track.id,
-          PreferredTrack(source: 'ytmusic', id: track.id, title: track.name),
-        );
-        await playYouTubeVideo(track.id, track.name, track: track);
-        _isLoading = false;
-        notifyListeners();
-        return;
+      final pref = await sourcePreferenceService.getPreference(track.id);
+      if (pref != null &&
+          (pref.source == 'ytmusic' || pref.source == 'youtube') &&
+          pref.id.length == _videoIdLength) {
+        _currentVideoId = pref.id;
+        _log('Resolved videoId from preferences: ${pref.id}');
       }
-
-      if (savedPreference != null) {
-        print(
-            '⭐ Found saved preference: ${savedPreference.source} - ${savedPreference.title}');
-
-        if (savedPreference.source == 'ytmusic' ||
-            savedPreference.source == 'youtube') {
-          // Play from YouTube using saved video ID
-          await playYouTubeVideo(savedPreference.id, savedPreference.title);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        } else if (savedPreference.source == 'jiosaavn') {
-          // Use saved URL directly if available, otherwise search
-          String? jiosaavnUrl = savedPreference.url;
-          if (jiosaavnUrl == null || jiosaavnUrl.isEmpty) {
-            print('🔍 Fetching JioSaavn URL for preferred track...');
-            jiosaavnUrl = await _jiosaavnService.getAudioUrl(
-              savedPreference.title,
-              track.artistName,
-            );
-          } else {
-            print('⚡ Using saved JioSaavn URL');
-          }
-          if (jiosaavnUrl != null && jiosaavnUrl.isNotEmpty) {
-            await _playFromJioSaavn(jiosaavnUrl, track: track);
-            _isLoading = false;
-            notifyListeners();
-            return;
-          }
-          print('⚠️ Preferred JioSaavn track not found, falling back...');
-        }
-      }
-
-      final preferredSource = await settingsService.getAudioSource();
-
-      // YT Music is default
-      if (preferredSource == PreferredAudioSource.ytmusic) {
-        print('🔍 Searching YT Music (preferred)...');
-        final videoId = await _ytMusicService.searchTrack(
-          track.name,
-          track.artistName,
-          durationMs: track.durationMs,
-        );
-
-        if (videoId != null) {
-          // Auto-save lookup result for fast retrieval next time
-          if (savedPreference == null) {
-            sourcePreferenceService.setPreference(
-              track.id,
-              PreferredTrack(source: 'ytmusic', id: videoId, title: track.name),
-            );
-          }
-          await playYouTubeVideo(videoId, track.name, track: track);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        }
-        print('⚠️ YT Music not found, trying YouTube...');
-      }
-
-      if (preferredSource == PreferredAudioSource.jiosaavn) {
-        print('🔍 Searching JioSaavn (preferred)...');
-        final jiosaavnUrl = await _jiosaavnService.getAudioUrl(
-          track.name,
-          track.artistName,
-        );
-
-        if (jiosaavnUrl != null && jiosaavnUrl.isNotEmpty) {
-          // Auto-save lookup result for fast retrieval next time
-          if (savedPreference == null) {
-            sourcePreferenceService.setPreference(
-              track.id,
-              PreferredTrack(
-                  source: 'jiosaavn',
-                  id: track.id,
-                  title: track.name,
-                  url: jiosaavnUrl),
-            );
-          }
-          await _playFromJioSaavn(jiosaavnUrl, track: track);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        }
-        print('⚠️ JioSaavn not found, trying YouTube...');
-      }
-
-      // Try regular YouTube
-      print('🔍 Searching YouTube...');
-      final videoId = await _youtubeService.searchTrack(
-        track.name,
-        track.artistName,
-        durationMs: track.durationMs,
-      );
-
-      if (videoId != null) {
-        // Auto-save lookup result for fast retrieval next time
-        if (savedPreference == null) {
-          sourcePreferenceService.setPreference(
-            track.id,
-            PreferredTrack(source: 'youtube', id: videoId, title: track.name),
-          );
-        }
-        await playYouTubeVideo(videoId, track.name, track: track);
-        _isLoading = false;
-        notifyListeners();
-        return;
-      }
-
-      // Fallback to JioSaavn
-      if (preferredSource != PreferredAudioSource.jiosaavn) {
-        print('⚠️ YouTube not found, trying JioSaavn...');
-        final jiosaavnUrl = await _jiosaavnService.getAudioUrl(
-          track.name,
-          track.artistName,
-        );
-
-        if (jiosaavnUrl != null && jiosaavnUrl.isNotEmpty) {
-          // Auto-save lookup result for fast retrieval next time
-          if (savedPreference == null) {
-            sourcePreferenceService.setPreference(
-              track.id,
-              PreferredTrack(
-                  source: 'jiosaavn',
-                  id: track.id,
-                  title: track.name,
-                  url: jiosaavnUrl),
-            );
-          }
-          await _playFromJioSaavn(jiosaavnUrl, track: track);
-          _isLoading = false;
-          notifyListeners();
-          return;
-        }
-      }
-
-      _isLoading = false;
-      notifyListeners();
-      throw Exception('Track not found on any source');
     } catch (e) {
-      _isLoading = false;
-      notifyListeners();
-      print('❌ Playback error: $e');
+      _log('Could not resolve videoId: $e');
+    }
+  }
 
-      // Retry up to 2 times
-      _retryCount++;
-      if (_retryCount <= 2) {
-        print('🔄 Retry attempt $_retryCount/2 for: ${track.name}');
-        await Future.delayed(const Duration(milliseconds: 1500));
+  /// Proactively fetch related songs when a track starts playing.
+  void _eagerEndlessPlayback() {
+    final hasUpcoming = _currentIndex >= 0 && _currentIndex < _queue.length - 1;
+    if (hasUpcoming) return;
+
+    Future(() async {
+      try {
+        if (await _tryEndlessPlayback()) {
+          _log('Eager: related songs added to queue');
+        }
+      } catch (e) {
+        _log('Eager endless error: $e');
+      }
+    });
+  }
+
+  // ─── Error Handling ────────────────────────────────
+
+  // BUG-1 & BUG-A FIX: Unified bidirectional fallback and retry pipeline
+  Future<void> _retryWithFallback(Track track) async {
+    if (_isRetrying) return;
+    _isRetrying = true;
+    _retryCount++;
+
+    try {
+      // First attempt: Retry the exact same source
+      if (_retryCount == 1) {
+        _log('Retry attempt 1/2 for: ${track.name} (Same source)');
+        await Future.delayed(const Duration(milliseconds: _retryDelayMs));
         _isRetrying = false;
         await playTrack(track);
         return;
       }
 
-      // All retries exhausted — skip to next track
-      print('⏩ All retries failed, skipping to next track');
+      // Second attempt: Fallback to alternative source
+      if (_retryCount == 2) {
+        _log('Retry attempt 2/2 for: ${track.name} (Source fallback)');
+        await Future.delayed(const Duration(milliseconds: _retryDelayMs));
+
+        if (_currentSource == AudioSourceType.youtube ||
+            _currentSource == AudioSourceType.ytmusic) {
+          _log('Trying JioSaavn fallback…');
+          final jiosaavnUrl = await _jiosaavnService.getAudioUrl(
+            track.name,
+            track.artistName,
+          );
+
+          if (jiosaavnUrl != null && jiosaavnUrl.isNotEmpty) {
+            _log('Playing from JioSaavn (fallback)');
+            _currentSource = AudioSourceType.jiosaavn;
+            await _player.open(Media(jiosaavnUrl, extras: _trackToMap(track)),
+                play: true);
+            _eagerEndlessPlayback();
+            _scheduleBackgroundCache(jiosaavnUrl);
+            _finishLoading();
+            _isRetrying = false;
+            return;
+          }
+        } else if (_currentSource == AudioSourceType.jiosaavn) {
+          _log('Trying YouTube fallback…');
+          final videoId = await _searchVideoId(track);
+          if (videoId != null) {
+            _log('Playing from YouTube (fallback)');
+            _currentSource = AudioSourceType.youtube;
+            await playYouTubeVideo(videoId, track.name, track: track);
+            _finishLoading();
+            _isRetrying = false;
+            return;
+          }
+        }
+      }
+
+      // Third attempt: All failed, skip to next
+      _log('All retries and fallbacks failed, skipping to next track');
       _retryCount = 0;
+      _isRetrying = false;
       if (_queue.isNotEmpty) {
         await playNext();
+      } else {
+        _finishLoading();
       }
+    } catch (e) {
+      _log('Error during retry/fallback: $e');
+      _isRetrying = false;
+      await _retryWithFallback(track); // Recursively triggers next stage
     }
   }
+
+  // ─── Source Resolution ─────────────────────────────
+
+  /// Determine which audio source to use for a track.
+  Future<({PreferredAudioSource source, PreferredTrack? preference})>
+      _resolveAudioSource(Track track) async {
+    await sourcePreferenceService.init();
+    final savedPreference =
+        await sourcePreferenceService.getPreference(track.id);
+
+    if (savedPreference != null) {
+      final source = savedPreference.source == 'jiosaavn'
+          ? PreferredAudioSource.jiosaavn
+          : PreferredAudioSource.ytmusic;
+      return (source: source, preference: savedPreference);
+    }
+
+    final source = await settingsService.getAudioSource();
+    return (source: source, preference: null);
+  }
+
+  // ─── Core Playback ─────────────────────────────────
+
+  /// Play a track — resolves the best source automatically.
+  Future<void> playTrack(Track track) async {
+    await initializationDone;
+
+    try {
+      _prepareTrackState(track);
+      notifyListeners();
+      _updateNotification();
+      _updateHomeWidget(track);
+
+      await _player.stop();
+
+      // 1. Try offline / cached files
+      if (await _tryPlayFromLocal(track)) return;
+
+      // 2. Try preloaded source
+      if (await _tryPlayFromPreload(track)) return;
+
+      // 3. Resolve source and play from network
+      await _playFromNetwork(track);
+    } catch (e) {
+      _isLoading = false;
+      notifyListeners();
+      _log('Playback error: $e');
+      await _retryWithFallback(track);
+    }
+  }
+
+  // BUG-1 FIX: reset _retryCount on every new track attempt
+  void _prepareTrackState(Track track) {
+    if (_currentTrack?.id != track.id) {
+      _retryCount = 0;
+    }
+    _currentTrack = track;
+    _currentVideoTitle = track.name;
+    _isRetrying = false;
+    _switchedToLocal = false;
+    _isLoading = true;
+    _log('Playing: ${track.name} by ${track.artistName}');
+
+    // CACHE-3: clean up stale streaming server sources
+    _cleanupStaleServerSources();
+  }
+
+  void _updateHomeWidget(Track track) {
+    HomeWidgetService.updateWidget(
+      track: track,
+      isPlaying: true,
+      duration: Duration(milliseconds: track.durationMs ?? 0),
+      position: Duration.zero,
+    );
+  }
+
+  /// CACHE-4: prune server sources for tracks no longer in queue.
+  void _cleanupStaleServerSources() {
+    final keepIds = _queue.map((t) => t.id).toSet();
+    if (_currentVideoId != null) keepIds.add(_currentVideoId!);
+    if (_preloadedVideoId != null) keepIds.add(_preloadedVideoId!);
+    _server.cleanupExcept(keepIds);
+  }
+
+  Future<bool> _tryPlayFromLocal(Track track) async {
+    await _downloadService.init();
+    if (_downloadService.isDownloaded(track.id)) {
+      final path = _downloadService.getDownloadedPath(track.id);
+      if (path != null) {
+        _log('Found downloaded file: ${track.name}');
+        await playLocalFile(path, track);
+        await _resolveVideoIdForTrack(track);
+        _eagerEndlessPlayback();
+        return true;
+      }
+    }
+
+    await audioCacheService.init();
+    final cachedPath = await audioCacheService.getCachedPath(track.id);
+    if (cachedPath != null) {
+      _log('Found cached file: ${track.name}');
+      await playLocalFile(cachedPath, track);
+      await _resolveVideoIdForTrack(track);
+      _eagerEndlessPlayback();
+      return true;
+    }
+
+    return false;
+  }
+
+  Future<bool> _tryPlayFromPreload(Track track) async {
+    if (_preloadedTrackId != track.id) return false;
+
+    if (_preloadedJioSaavnUrl != null) {
+      _log('Using preloaded JioSaavn URL');
+      await _playFromJioSaavn(_preloadedJioSaavnUrl!, track: track);
+      _finishLoading();
+      return true;
+    }
+
+    if (_preloadedVideoId != null) {
+      _log('Using preloaded YouTube ID');
+      await playYouTubeVideo(_preloadedVideoId!, track.name, track: track);
+      _finishLoading();
+      return true;
+    }
+
+    return false;
+  }
+
+  Future<void> _playFromNetwork(Track track) async {
+    final resolved = await _resolveAudioSource(track);
+    final savedPreference = resolved.preference;
+
+    // Track ID is already a YouTube videoId — play directly
+    if (track.id.length == _videoIdLength && savedPreference == null) {
+      _log('Track ID looks like a videoId, playing directly: ${track.id}');
+      sourcePreferenceService.setPreference(
+        track.id,
+        PreferredTrack(source: 'ytmusic', id: track.id, title: track.name),
+      );
+      await playYouTubeVideo(track.id, track.name, track: track);
+      _finishLoading();
+      return;
+    }
+
+    // Saved preference
+    if (savedPreference != null) {
+      _log(
+          'Found saved preference: ${savedPreference.source} — ${savedPreference.title}');
+      if (await _playFromSavedPreference(track, savedPreference)) return;
+    }
+
+    // Search preferred source, then fall back
+    final preferredSource = resolved.source;
+    if (await _searchAndPlayFromPreferred(
+        track, preferredSource, savedPreference)) {
+      return;
+    }
+
+    // Nothing worked
+    _isLoading = false;
+    notifyListeners();
+    throw Exception('Track not found on any source');
+  }
+
+  Future<bool> _playFromSavedPreference(
+      Track track, PreferredTrack pref) async {
+    if (pref.source == 'ytmusic' || pref.source == 'youtube') {
+      await playYouTubeVideo(pref.id, pref.title, track: track);
+      _finishLoading();
+      return true;
+    }
+
+    if (pref.source == 'jiosaavn') {
+      // Try cached URL first (JioSaavn URLs are stable)
+      String? url = pref.url;
+      if (url != null && url.isNotEmpty) {
+        try {
+          await _playFromJioSaavn(url, track: track);
+          _finishLoading();
+          return true;
+        } catch (e) {
+          _log('JioSaavn cached URL failed, re-searching…');
+        }
+      }
+
+      // Fallback: fresh search by name
+      url = await _jiosaavnService.getAudioUrl(pref.title, track.artistName);
+      if (url != null && url.isNotEmpty) {
+        // Update stored URL for next time
+        sourcePreferenceService.setPreference(
+          track.id,
+          PreferredTrack(
+              source: 'jiosaavn', id: track.id, title: pref.title, url: url),
+        );
+        await _playFromJioSaavn(url, track: track);
+        _finishLoading();
+        return true;
+      }
+      _log('Preferred JioSaavn track not found, falling back…');
+    }
+
+    return false;
+  }
+
+  Future<bool> _searchAndPlayFromPreferred(
+      Track track,
+      PreferredAudioSource preferredSource,
+      PreferredTrack? savedPreference) async {
+    // Try preferred source first
+    if (preferredSource == PreferredAudioSource.ytmusic) {
+      if (await _searchAndPlayYouTube(track, savedPreference,
+          service: 'YT Music', searcher: _ytMusicService)) {
+        return true;
+      }
+      _log('YT Music not found, trying YouTube…');
+    }
+
+    if (preferredSource == PreferredAudioSource.jiosaavn) {
+      if (await _searchAndPlayJioSaavn(track, savedPreference)) return true;
+      _log('JioSaavn not found, trying YouTube…');
+    }
+
+    // YouTube fallback
+    if (await _searchAndPlayYouTube(track, savedPreference,
+        service: 'YouTube', searcher: _youtubeService)) {
+      return true;
+    }
+
+    // JioSaavn fallback (if not already tried)
+    if (preferredSource != PreferredAudioSource.jiosaavn) {
+      _log('YouTube not found, trying JioSaavn…');
+      if (await _searchAndPlayJioSaavn(track, savedPreference)) return true;
+    }
+
+    return false;
+  }
+
+  Future<bool> _searchAndPlayYouTube(
+      Track track, PreferredTrack? savedPreference,
+      {required String service, required dynamic searcher}) async {
+    _log('Searching $service…');
+    final videoId = await (searcher as dynamic).searchTrack(
+      track.name,
+      track.artistName,
+      durationMs: track.durationMs,
+    ) as String?;
+
+    if (videoId == null) return false;
+
+    if (savedPreference == null) {
+      final sourceName = service == 'YT Music' ? 'ytmusic' : 'youtube';
+      sourcePreferenceService.setPreference(
+        track.id,
+        PreferredTrack(source: sourceName, id: videoId, title: track.name),
+      );
+    }
+    await playYouTubeVideo(videoId, track.name, track: track);
+    _finishLoading();
+    return true;
+  }
+
+  Future<bool> _searchAndPlayJioSaavn(
+      Track track, PreferredTrack? savedPreference) async {
+    _log('Searching JioSaavn…');
+    final url = await _jiosaavnService.getAudioUrl(
+      track.name,
+      track.artistName,
+    );
+
+    if (url == null || url.isEmpty) return false;
+
+    if (savedPreference == null) {
+      sourcePreferenceService.setPreference(
+        track.id,
+        PreferredTrack(
+            source: 'jiosaavn', id: track.id, title: track.name, url: url),
+      );
+    }
+    await _playFromJioSaavn(url, track: track);
+    _finishLoading();
+    return true;
+  }
+
+  void _finishLoading() {
+    _isLoading = false;
+    notifyListeners();
+  }
+
+  // _retryOrSkip naturally subsumed by _retryWithFallback
+
+  // ─── Source-Specific Playback ──────────────────────
 
   Future<void> playYouTubeVideo(String videoId, String title,
       {Track? track}) async {
@@ -893,74 +1053,41 @@ class AudioPlayerService extends ChangeNotifier {
         _currentTrack = track;
         _updateNotification();
       }
-      print('🎵 Loading: $title');
+      _log('Loading: $title');
       notifyListeners();
 
-      final cached = _cacheService.get(videoId);
-      if (cached != null) {
-        print('📦 Using cached YouTube URL');
-        await _player.open(
-          Media(cached.highQualityUrl,
-              extras: track != null ? _trackToMap(track) : null),
-          play: true,
-        );
-        print('✅ Playback started (cached)');
-        notifyListeners();
-        _eagerEndlessPlayback();
-        return;
-      }
+      _log('Fetching stream info…');
 
-      print('🔍 Fetching stream info...');
-
-      String url;
-
-      // Check if server already has it (preloaded)
-      if (_server.hasSource(videoId)) {
-        print('🚀 Using pre-fetched stream info form server');
-        final info = _server.getSource(videoId)!;
-        url = info.url.toString();
-        print(
-            '🔊 Bitrate: ${info.bitrate.kiloBitsPerSecond.toStringAsFixed(0)} kbps');
-      } else {
+      if (!_server.hasSource(videoId)) {
         final streamInfo = await _youtubeService.getAudioStreamInfo(videoId);
+        if (streamInfo == null) throw Exception('No audio stream available');
 
-        if (streamInfo == null) {
-          throw Exception('No audio stream available');
-        }
-
-        print(
-            '🔊 Bitrate: ${streamInfo.bitrate.kiloBitsPerSecond.toStringAsFixed(0)} kbps');
-
-        url = streamInfo.url.toString();
-        final expireMatch = RegExp(r'expire=(\d+)').firstMatch(url);
-        if (expireMatch != null) {
-          _cacheService.put(
-              videoId, url, url, int.parse(expireMatch.group(1)!));
-        }
-
+        _log(
+            'Bitrate: ${streamInfo.bitrate.kiloBitsPerSecond.toStringAsFixed(0)} kbps');
         _server.setSource(videoId, streamInfo);
+      } else {
+        final info = _server.getSource(videoId)!;
+        _log('Using pre-fetched stream info from server');
+        _log(
+            'Bitrate: ${info.bitrate.kiloBitsPerSecond.toStringAsFixed(0)} kbps');
       }
+
       final serverUrl = _server.getStreamUrl(videoId);
-      print('🌐 Playing from: $serverUrl');
+      _log('Playing from server: $serverUrl');
 
       await _player.open(Media(serverUrl), play: true);
-      print('✅ Playback started (YouTube)');
+      _log('Playback started (YouTube)');
       notifyListeners();
 
-      // Proactively populate queue with related songs if no upcoming tracks
       _eagerEndlessPlayback();
 
-      // Auto-cache in background (respects cache-enabled setting & size limit)
-      if (_currentTrack != null) {
-        final trackToCache = _currentTrack!;
-        final urlToCache = url;
-        Future.delayed(const Duration(seconds: 10), () {
-          audioCacheService.cacheAudio(trackToCache.id, urlToCache,
-              track: trackToCache);
-        });
+      // Ensure we cache the actual external URL for background downloads
+      final info = _server.getSource(videoId);
+      if (info != null) {
+        _scheduleBackgroundCache(info.url.toString());
       }
     } catch (e) {
-      print('❌ YouTube playback error: $e');
+      _log('YouTube playback error: $e');
       rethrow;
     }
   }
@@ -969,120 +1096,186 @@ class AudioPlayerService extends ChangeNotifier {
     try {
       _currentVideoTitle = track?.name ?? 'Unknown Track';
       _currentSource = AudioSourceType.jiosaavn;
-      print('🎵 Loading JioSaavn stream...');
+      _log('Loading JioSaavn stream…');
       notifyListeners();
 
       await _player.open(
         Media(url, extras: track != null ? _trackToMap(track) : null),
         play: true,
       );
-      print('✅ JioSaavn playback started');
+      _log('JioSaavn playback started');
       notifyListeners();
 
-      // Auto-cache in background (respects cache-enabled setting & size limit)
-      if (_currentTrack != null) {
-        final trackToCache = _currentTrack!;
-        final urlToCache = url;
-        Future.delayed(const Duration(seconds: 10), () {
-          audioCacheService.cacheAudio(trackToCache.id, urlToCache,
-              track: trackToCache);
-        });
-      }
+      _eagerEndlessPlayback();
+      _scheduleBackgroundCache(url);
     } catch (e) {
-      print('❌ JioSaavn playback error: $e');
+      _log('JioSaavn playback error: $e');
       rethrow;
     }
   }
 
   Future<List<JioSaavnTrack>> getAlternatives(
-      String trackName, String artistName) async {
+      String trackName, String artistName) {
     return _jiosaavnService.searchAlternatives('$trackName $artistName');
   }
 
+  // BUG-4 FIX: guard against null _currentTrack
   Future<void> playJioSaavnTrack(JioSaavnTrack track) async {
     try {
       _currentVideoTitle = track.name;
       _currentSource = AudioSourceType.jiosaavn;
-      print('🎵 Playing JioSaavn: ${track.name}');
+      _log('Playing JioSaavn: ${track.name}');
       notifyListeners();
 
       await _player.stop();
-      await _player.open(Media(track.url, extras: _trackToMap(_currentTrack!)),
-          play: true);
-      print('✅ JioSaavn playback started');
+      await _player.open(
+        Media(track.url,
+            extras: _currentTrack != null ? _trackToMap(_currentTrack!) : null),
+        play: true,
+      );
+      _log('JioSaavn playback started');
       notifyListeners();
 
-      // Auto-cache in background (respects cache-enabled setting & size limit)
-      if (_currentTrack != null) {
-        final trackToCache = _currentTrack!;
-        final urlToCache = track.url;
-        Future.delayed(const Duration(seconds: 10), () {
-          audioCacheService.cacheAudio(trackToCache.id, urlToCache,
-              track: trackToCache);
-        });
-      }
+      _eagerEndlessPlayback();
+      _scheduleBackgroundCache(track.url);
     } catch (e) {
-      print('❌ JioSaavn playback error: $e');
+      _log('JioSaavn playback error: $e');
       rethrow;
     }
   }
 
+  // BUG-3 FIX: verify track is still current before caching
+  void _scheduleBackgroundCache(String url) {
+    if (_currentTrack == null) return;
+    final trackToCache = _currentTrack!;
+    final trackId = trackToCache.id;
+    Future.delayed(const Duration(seconds: _autoCacheDelaySec), () async {
+      if (_currentTrack?.id != trackId) return;
+      // Skip if already cached
+      await audioCacheService.init();
+      final existingPath = await audioCacheService.getCachedPath(trackId);
+      if (existingPath != null) return;
+      audioCacheService.cacheAudio(trackToCache.id, url, track: trackToCache);
+    });
+  }
+
+  // ─── Basic Controls ────────────────────────────────
+
   Future<void> play() async {
-    // Restore state if needed (e.g. after hot restart or memory clear)
+    _log('[Audio Action] play() called');
     if (_currentTrack == null) {
-      print('⚠️ _currentTrack is null. Attempting restoration...');
-      final playlist = _player.state.playlist;
-      print(
-          '📊 Playlist length: ${playlist.medias.length}, Index: ${playlist.index}');
-
-      if (playlist.medias.isNotEmpty) {
-        final index = playlist.index;
-        if (index >= 0 && index < playlist.medias.length) {
-          final media = playlist.medias[index];
-          print('📦 Media extras: ${media.extras}');
-
-          if (media.extras != null && media.extras!.isNotEmpty) {
-            try {
-              _currentTrack = _mapToTrack(media.extras!);
-              print('♻️ Restored track state: ${_currentTrack!.name}');
-            } catch (e) {
-              print('⚠️ Failed to restore track state: $e');
-            }
-          } else {
-            print('⚠️ Media has no extras (Old session?)');
-          }
-        }
-      } else {
-        print('⚠️ Playlist is empty - cannot restore');
-      }
+      await _tryRestoreFromPlaylist();
     }
 
-    // If track was restored from saved state but not loaded into player yet
     if (_currentTrack != null && _player.state.playlist.medias.isEmpty) {
-      print('▶️ Loading restored track: ${_currentTrack!.name}');
-      final savedPos = _savedPositionMs;
-      _savedPositionMs = null;
-      await playTrack(_currentTrack!);
-      // Seek to saved position after loading
-      if (savedPos != null && savedPos > 0) {
-        await Future.delayed(const Duration(milliseconds: 500));
-        seek(Duration(milliseconds: savedPos));
-      }
+      await _resumeRestoredTrack();
       return;
     }
 
+    if (_currentTrack != null && !_switchedToLocal) {
+      final switched = await _trySwitchToLocalFile();
+      if (switched) {
+        _switchedToLocal = true;
+        return;
+      }
+    }
+
     await _player.play();
-    // Ensure notification is active/updated when resuming
     _updateNotification();
     notifyListeners();
   }
 
+  Future<void> _tryRestoreFromPlaylist() async {
+    _log('_currentTrack is null — attempting restoration…');
+    final playlist = _player.state.playlist;
+
+    if (playlist.medias.isEmpty) {
+      _log('Playlist is empty — cannot restore');
+      return;
+    }
+
+    final index = playlist.index;
+    if (index < 0 || index >= playlist.medias.length) return;
+
+    final media = playlist.medias[index];
+    if (media.extras == null || media.extras!.isEmpty) {
+      _log('Media has no extras (old session?)');
+      return;
+    }
+
+    try {
+      _currentTrack = _mapToTrack(media.extras!);
+      _log('Restored track state: ${_currentTrack!.name}');
+    } catch (e) {
+      _log('Failed to restore track state: $e');
+    }
+  }
+
+  Future<void> _resumeRestoredTrack() async {
+    _log('Loading restored track: ${_currentTrack!.name}');
+    final savedPos = _savedPositionMs;
+    _savedPositionMs = null;
+    await playTrack(_currentTrack!);
+    if (savedPos != null && savedPos > 0) {
+      await Future.delayed(const Duration(milliseconds: 500));
+      await seek(Duration(milliseconds: savedPos));
+    }
+  }
+
+  // BUG-6 FIX: added null guard
+  Future<bool> _trySwitchToLocalFile() async {
+    if (_currentTrack == null) return false;
+
+    final currentUri = _player.state.playlist.medias.isNotEmpty
+        ? _player.state.playlist.medias[_player.state.playlist.index].uri
+        : '';
+
+    if (!currentUri.startsWith('http')) return false;
+
+    await _downloadService.init();
+    await audioCacheService.init();
+
+    String? localPath;
+    if (_downloadService.isDownloaded(_currentTrack!.id)) {
+      localPath = _downloadService.getDownloadedPath(_currentTrack!.id);
+    } else {
+      localPath = await audioCacheService.getCachedPath(_currentTrack!.id);
+    }
+
+    if (localPath == null) return false;
+
+    // IMPORTANT: capture position BEFORE open() resets it to 0
+    final savedPosition = _player.state.position;
+    _log('Switching to local file (pos: $savedPosition): $localPath');
+
+    // Open without auto-play so we can seek first
+    await _player.open(
+      Media(localPath, extras: _trackToMap(_currentTrack!)),
+      play: false,
+    );
+
+    // Wait for the new source to initialize before seeking
+    if (savedPosition.inMilliseconds > 0) {
+      await Future.delayed(const Duration(milliseconds: 300));
+      await _player.seek(savedPosition);
+    }
+
+    // Now start playback from the correct position
+    await _player.play();
+
+    _updateNotification();
+    notifyListeners();
+    return true;
+  }
+
   Future<void> pause() async {
+    _log('[Audio Action] pause() called');
     await _player.pause();
     notifyListeners();
   }
 
   Future<void> stop() async {
+    _log('[Audio Action] stop() called');
     await _player.stop();
     _currentTrack = null;
     _currentVideoTitle = null;
@@ -1091,35 +1284,40 @@ class AudioPlayerService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> seek(Duration position) async => await _player.seek(position);
+  Future<void> seek(Duration position) async {
+    _log('[Audio Action] seek() called to $position');
+    await _player.seek(position);
+  }
 
-  /// Play a local file (for offline playback)
   Future<void> playLocalFile(String filePath, Track track) async {
     try {
       _currentTrack = track;
       _currentVideoTitle = track.name;
       _isLoading = true;
-      print('🎵 Playing offline: ${track.name}');
+      _log('Playing offline: ${track.name}');
       notifyListeners();
 
-      // Update media notification
       _updateNotification();
 
       await _player.stop();
-      await _player.open(Media(filePath, extras: _trackToMap(track)),
-          play: true);
+      await _player.open(
+        Media(filePath, extras: _trackToMap(track)),
+        play: true,
+      );
 
       _isLoading = false;
-      _currentSource = null; // Local file
-      print('✅ Offline playback started');
+      _currentSource = null;
+      _log('Offline playback started');
       notifyListeners();
     } catch (e) {
       _isLoading = false;
       notifyListeners();
-      print('❌ Offline playback error: $e');
+      _log('Offline playback error: $e');
       rethrow;
     }
   }
+
+  // ─── Serialization ─────────────────────────────────
 
   Map<String, dynamic> _trackToMap(Track track) {
     return {
@@ -1143,19 +1341,26 @@ class AudioPlayerService extends ChangeNotifier {
     );
   }
 
+  // ─── Lifecycle ─────────────────────────────────────
+
+  // FEAT-3: cancel stream subscriptions to prevent listener leaks
   @override
   void dispose() {
+    for (final sub in _subscriptions) {
+      sub.cancel();
+    }
+    _subscriptions.clear();
     _savePlayerState();
     _player.dispose();
     _youtubeService.dispose();
-    _cacheService.clear();
+
     _server.stop();
     super.dispose();
   }
 
-  // ─── State Persistence ───────────────────────────
+  // ─── State Persistence ─────────────────────────────
 
-  /// Save current player state to SharedPreferences
+  // FEAT-2: persist shuffle & repeat mode
   Future<void> _savePlayerState() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -1164,17 +1369,18 @@ class AudioPlayerService extends ChangeNotifier {
         'currentIndex': _currentIndex,
         'positionMs': _player.state.position.inMilliseconds,
         'wasPlaying': _player.state.playing,
+        'isShuffled': _isShuffled,
+        'repeatMode': _repeatMode,
       };
       await prefs.setString(_stateKey, jsonEncode(state));
     } catch (e) {
-      print('⚠️ Failed to save player state: $e');
+      _log('Failed to save player state: $e');
     }
   }
 
-  /// Public wrapper for lifecycle save
   Future<void> savePlayerStatePublic() => _savePlayerState();
 
-  /// Restore player state from SharedPreferences
+  // FEAT-2: restore shuffle & repeat mode
   Future<void> restorePlayerState() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -1188,27 +1394,29 @@ class AudioPlayerService extends ChangeNotifier {
 
       if (queueData == null || queueData.isEmpty || savedIndex < 0) return;
 
-      // Restore queue
       _queue = queueData
           .map((t) => Track.fromJson(t as Map<String, dynamic>))
           .toList();
       _currentIndex = savedIndex.clamp(0, _queue.length - 1);
 
+      // Restore shuffle & repeat mode
+      _isShuffled = state['isShuffled'] as bool? ?? false;
+      _repeatMode = state['repeatMode'] as int? ?? 0;
+
       final track = _queue[_currentIndex];
       if (track.name.isEmpty) return;
 
-      print(
-          '🔄 Restored state: ${track.name} at ${Duration(milliseconds: positionMs)}');
+      _log(
+          'Restored state: ${track.name} at ${Duration(milliseconds: positionMs)}');
 
-      // Only restore metadata — do NOT auto-play
       _currentTrack = track;
       _currentVideoTitle = track.name;
       _savedPositionMs = positionMs;
       notifyListeners();
 
-      print('✅ Player state restored (paused)');
+      _log('Player state restored (paused)');
     } catch (e) {
-      print('⚠️ Failed to restore player state: $e');
+      _log('Failed to restore player state: $e');
     }
   }
 }

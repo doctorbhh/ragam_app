@@ -7,6 +7,7 @@ import '../../services/library_service.dart';
 import '../../models/track.dart';
 import '../theme/glass_theme.dart';
 import '../widgets/animated_error_widget.dart';
+import '../widgets/offline_aware_image.dart';
 import 'playlist_detail_screen.dart';
 
 /// Library screen - user's playlists and saved content
@@ -45,30 +46,37 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 'type': item.type,
                 'imageUrl': item.imageUrl,
                 'owner': item.owner ?? '',
-                'isSaved': true, // Mark as locally saved
+                'isSaved': true,
               })
           .toList();
 
-      // Load Spotify playlists
+      // Check if user is logged in via YT Music (sapisid present)
+      final authService = ref.read(authServiceProvider);
+      final creds = authService.credentials;
+      final isYtMusicUser = creds?.sapisid != null;
+
       List<Map<String, dynamic>> spotifyPlaylists = [];
-      try {
-        final spotifyService = ref.read(spotifyGqlProvider);
-        final result = await spotifyService.getSavedPlaylists(limit: 50);
-        final items = (result['items'] as List?) ?? [];
-        spotifyPlaylists = items
-            .map((item) => {
-                  'id': item['id'] ?? item['uri'] ?? '',
-                  'name': item['name'] ?? 'Unknown',
-                  'type': 'Playlist',
-                  'imageUrl': (item['images'] as List?)?.firstOrNull?['url'],
-                  'owner': item['owner']?['display_name'] ?? 'Spotify',
-                  'isSaved': false,
-                })
-            .toList()
-            .cast<Map<String, dynamic>>();
-      } catch (e) {
-        // Spotify may not be logged in — that's fine, show saved items only
-        print('Spotify library load: $e');
+
+      if (!isYtMusicUser) {
+        // Only fetch Spotify playlists if NOT a YT Music user
+        try {
+          final spotifyService = ref.read(spotifyGqlProvider);
+          final result = await spotifyService.getSavedPlaylists(limit: 50);
+          final items = (result['items'] as List?) ?? [];
+          spotifyPlaylists = items
+              .map((item) => {
+                    'id': item['id'] ?? item['uri'] ?? '',
+                    'name': item['name'] ?? 'Unknown',
+                    'type': 'Playlist',
+                    'imageUrl': (item['images'] as List?)?.firstOrNull?['url'],
+                    'owner': item['owner']?['display_name'] ?? 'Spotify',
+                    'isSaved': false,
+                  })
+              .toList()
+              .cast<Map<String, dynamic>>();
+        } catch (e) {
+          print('Spotify library load: $e');
+        }
       }
 
       if (mounted) {
@@ -248,20 +256,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           width: 60,
           height: 60,
           color: Colors.grey[800],
-          child: item['imageUrl'] != null
-              ? Image.network(
-                  item['imageUrl'],
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Icon(
-                    _getTypeIcon(type),
-                    color: Colors.white54,
-                  ),
-                )
-              : Icon(
-                  _getTypeIcon(type),
-                  color: Colors.white54,
-                  size: 28,
-                ),
+          child: safeNetworkImage(
+            item['imageUrl'],
+            width: 60,
+            height: 60,
+            fit: BoxFit.cover,
+            placeholder: Icon(
+              _getTypeIcon(type),
+              color: Colors.white54,
+              size: 28,
+            ),
+          ),
         ),
       ),
       title: Text(
@@ -374,8 +379,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
             final item = offlineItems[index];
             final track = item['track'] as Track;
             final isDownloaded = item['type'] == 'download';
+            final isCached = item['type'] == 'cached';
 
-            return ListTile(
+            final tile = ListTile(
               contentPadding: const EdgeInsets.symmetric(vertical: 4),
               leading: ClipRRect(
                 borderRadius: BorderRadius.circular(4),
@@ -383,19 +389,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   width: 50,
                   height: 50,
                   color: Colors.grey[800],
-                  child: track.albumArtUrl != null
-                      ? Image.network(
-                          track.albumArtUrl!,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => const Icon(
-                            Icons.music_note,
-                            color: Colors.white54,
-                          ),
-                        )
-                      : const Icon(
-                          Icons.music_note,
-                          color: Colors.white54,
-                        ),
+                  child: OfflineAwareImage(
+                    imageUrl: track.albumArtUrl,
+                    trackId: track.id,
+                    width: 50,
+                    height: 50,
+                    fit: BoxFit.cover,
+                    errorWidget: const Icon(
+                      Icons.music_note,
+                      color: Colors.white54,
+                    ),
+                  ),
                 ),
               ),
               title: Text(
@@ -418,6 +422,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                         : Colors.grey[400],
                     size: 20,
                   ),
+                  if (isCached)
+                    IconButton(
+                      icon: Icon(Icons.delete_outline,
+                          color: Colors.grey[500], size: 20),
+                      onPressed: () => _confirmDeleteCached(track),
+                    ),
                 ],
               ),
               onTap: () async {
@@ -428,9 +438,83 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 await audioPlayer.playTrack(track);
               },
             );
+
+            // Only cached songs can be swiped to delete
+            if (isCached) {
+              return Dismissible(
+                key: Key('cached_${track.id}'),
+                direction: DismissDirection.endToStart,
+                background: Container(
+                  alignment: Alignment.centerRight,
+                  padding: const EdgeInsets.only(right: 20),
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withOpacity(0.8),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Icon(Icons.delete, color: Colors.white),
+                ),
+                confirmDismiss: (direction) async {
+                  return await _showDeleteConfirmation(track);
+                },
+                onDismissed: (direction) async {
+                  await _deleteCachedTrack(track.id);
+                },
+                child: tile,
+              );
+            }
+
+            return tile;
           },
         );
       },
     );
+  }
+
+  /// Show confirmation and delete cached track (called from icon button)
+  void _confirmDeleteCached(Track track) async {
+    final confirmed = await _showDeleteConfirmation(track);
+    if (confirmed) {
+      await _deleteCachedTrack(track.id);
+    }
+  }
+
+  /// Show a confirmation dialog before deleting a cached song
+  Future<bool> _showDeleteConfirmation(Track track) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            backgroundColor: const Color(0xFF1A1A1A),
+            title: const Text(
+              'Delete Cached Song?',
+              style: TextStyle(color: Colors.white),
+            ),
+            content: Text(
+              'Are you sure you want to delete "${track.name}" from cache?\n\nThis will remove the offline copy. The song will be re-cached when you play it online.',
+              style: TextStyle(color: Colors.grey[400]),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Cancel'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text(
+                  'Delete',
+                  style: TextStyle(color: Colors.red),
+                ),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  /// Actually delete a cached track from AudioCacheService
+  Future<void> _deleteCachedTrack(String trackId) async {
+    await audioCacheService.removeCachedTrack(trackId);
+    // Re-trigger the UI
+    if (mounted) setState(() {});
   }
 }

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers.dart';
 import '../screens/player_screen.dart';
 import '../theme/glass_theme.dart';
+import 'offline_aware_image.dart';
 
 /// Mini player widget — pill-shaped floating bar above bottom nav
 /// Circular album art · track info + progress · prev/play/next · more
@@ -146,13 +147,14 @@ class MiniPlayer extends ConsumerWidget {
         ),
       ),
       child: ClipOval(
-        child: audioPlayer.currentTrack?.albumArtUrl != null
-            ? Image.network(
-                audioPlayer.currentTrack!.albumArtUrl!,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => _buildArtPlaceholder(),
-              )
-            : _buildArtPlaceholder(),
+        child: OfflineAwareImage(
+          imageUrl: audioPlayer.currentTrack?.albumArtUrl,
+          trackId: audioPlayer.currentTrack?.id,
+          width: 48,
+          height: 48,
+          fit: BoxFit.cover,
+          errorWidget: _buildArtPlaceholder(),
+        ),
       ),
     );
   }

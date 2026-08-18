@@ -5,6 +5,7 @@ import '../../models/track.dart';
 import '../../providers.dart';
 import '../../services/download_service.dart';
 import '../theme/glass_theme.dart';
+import '../widgets/offline_aware_image.dart';
 import 'player_screen.dart';
 
 /// Downloads screen - shows downloaded songs for offline playback
@@ -218,20 +219,19 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               contentPadding: const EdgeInsets.all(8),
               leading: ClipRRect(
                 borderRadius: BorderRadius.circular(4),
-                child: track.albumArtUrl != null
-                    ? Image.network(
-                        track.albumArtUrl!,
-                        width: 50,
-                        height: 50,
-                        fit: BoxFit.cover,
-                      )
-                    : Container(
-                        width: 50,
-                        height: 50,
-                        color: Colors.grey[800],
-                        child:
-                            const Icon(Icons.music_note, color: Colors.white54),
-                      ),
+                child: OfflineAwareImage(
+                  imageUrl: track.albumArtUrl,
+                  trackId: track.id,
+                  width: 50,
+                  height: 50,
+                  fit: BoxFit.cover,
+                  errorWidget: Container(
+                    width: 50,
+                    height: 50,
+                    color: Colors.grey[800],
+                    child: const Icon(Icons.music_note, color: Colors.white54),
+                  ),
+                ),
               ),
               title: Text(
                 track.name,
@@ -321,19 +321,17 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 width: 56,
                 height: 56,
                 color: Colors.grey[800],
-                child: track.albumArtUrl != null
-                    ? Image.network(
-                        track.albumArtUrl!,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => const Icon(
-                          Icons.music_note,
-                          color: Colors.white54,
-                        ),
-                      )
-                    : const Icon(
-                        Icons.music_note,
-                        color: Colors.white54,
-                      ),
+                child: OfflineAwareImage(
+                  imageUrl: track.albumArtUrl,
+                  trackId: track.id,
+                  width: 56,
+                  height: 56,
+                  fit: BoxFit.cover,
+                  errorWidget: const Icon(
+                    Icons.music_note,
+                    color: Colors.white54,
+                  ),
+                ),
               ),
             ),
             title: Text(

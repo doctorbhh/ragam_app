@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers.dart';
 import '../../models/track.dart';
 import '../../services/ytmusic_service.dart';
+import '../widgets/offline_aware_image.dart';
 
 import 'player_screen.dart';
 import 'playlist_detail_screen.dart';
@@ -339,12 +340,16 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           width: 50,
           height: 50,
           color: Colors.grey[800],
-          child: imageUrl != null
-              ? Image.network(imageUrl, fit: BoxFit.cover)
-              : Icon(
-                  _getIconForType(type),
-                  color: Colors.white54,
-                ),
+          child: safeNetworkImage(
+            imageUrl,
+            width: 50,
+            height: 50,
+            fit: BoxFit.cover,
+            placeholder: Icon(
+              _getIconForType(type),
+              color: Colors.white54,
+            ),
+          ),
         ),
       ),
       title: Text(

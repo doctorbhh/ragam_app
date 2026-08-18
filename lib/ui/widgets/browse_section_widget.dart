@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:glass_kit/glass_kit.dart';
 import '../../models/home_section.dart';
+import 'offline_aware_image.dart';
 
 /// Horizontal scroll section widget for home screen
 class BrowseSectionWidget extends StatelessWidget {
@@ -87,13 +88,13 @@ class BrowseSectionWidget extends StatelessWidget {
                   color: Colors.grey.shade800,
                   borderRadius: BorderRadius.circular(isArtist ? 70 : 8),
                 ),
-                child: item.imageUrl != null
-                    ? Image.network(
-                        item.imageUrl!,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => _placeholderIcon(item),
-                      )
-                    : _placeholderIcon(item),
+                child: safeNetworkImage(
+                  item.imageUrl,
+                  width: 140,
+                  height: 140,
+                  fit: BoxFit.cover,
+                  placeholder: _placeholderIcon(item),
+                ),
               ),
             ),
             const SizedBox(height: 8),
